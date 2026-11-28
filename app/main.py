@@ -34,19 +34,22 @@ SELLPY_FACET_CACHE: dict[str,tuple[float,dict[str,list[str]]]] = {}
 TRADERA_CATEGORY_CACHE: tuple[float,list[dict[str,Any]]] | None = None
 TRADERA_CATEGORY_TTL = 86400
 SELLPY_DEFAULTS = {"application_id":"M6WNFR0LVI","search_key":"313e09c3b00b6e2da5dbe382cd1c8f4b"}
+GRAILED_DEFAULTS = {"application_id":"MNRWEFSS2Q","search_key":"c89dbaddf15fe70e1941a109bf7c2a3d"}
+DEPOP_SIZE_CACHE: tuple[float,dict[str,list[str]]] | None = None
 SELLPY_INDEXES = {"newest":"prod_marketItem_se_saleStartedAt_desc","cheapest":"prod_marketItem_se_price_asc","expensive":"prod_marketItem_se_price_desc_virtual"}
+GRAILED_INDEXES = {"newest":"Listing_by_date_added_production","cheapest":"Listing_by_low_price_production","expensive":"Listing_by_high_price_production"}
 CATEGORY_GROUPS = [
-    ("Tröjor & hoodies", ("tröja", "tröjor", "tjocktröja", "tjocktröjor", "hoodie", "hoodies", "sweatshirt", "sweatshirts", "sweater", "jumper", "kofta", "koftor", "stickat", "cardigan", "knitwear")),
-    ("Jeans & byxor", ("jeans", "byxa", "byxor", "trousers", "pants", "chinos", "leggings")),
-    ("Skjortor & blusar", ("skjorta", "skjortor", "shirt", "shirts", "blus", "blusar", "blouse", "blouses")),
-    ("T-shirts & toppar", ("t-shirt", "t-shirts", "tshirt", "tshirts", "toppar", "topp", "tops")),
-    ("Jackor & ytterkläder", ("jacka", "jackor", "jacket", "jackets", "ytterkläder", "outerwear", "kappa", "kappor", "coat", "coats", "parka", "väst", "västar")),
+    ("Tröjor & hoodies", ("tröja", "tröjor", "tjocktröja", "tjocktröjor", "hoodie", "hoodies", "sweatshirt", "sweatshirts", "sweater", "jumper", "kofta", "koftor", "stickat", "cardigan", "knitwear", "sweaters", "knits", "crewnecks", "pullovers")),
+    ("Jeans & byxor", ("jeans", "denim", "byxa", "byxor", "trousers", "pants", "chinos", "leggings", "bottoms", "joggers")),
+    ("Skjortor & blusar", ("skjorta", "skjortor", "shirt", "shirts", "blus", "blusar", "blouse", "blouses", "button ups", "button up", "polos", "polo shirts")),
+    ("T-shirts & toppar", ("t-shirt", "t-shirts", "tshirt", "tshirts", "toppar", "topp", "tops", "tank tops", "sleeveless", "short sleeve shirts", "jerseys")),
+    ("Jackor & ytterkläder", ("jacka", "jackor", "jacket", "jackets", "ytterkläder", "outerwear", "kappa", "kappor", "coat", "coats", "parka", "väst", "västar", "light jackets", "bombers", "bomber jackets", "leather jackets", "blazers", "suits", "tuxedos")),
     ("Klänningar", ("klänning", "klänningar", "dress", "dresses")),
-    ("Kjolar", ("kjol", "kjolar", "skirt", "skirts")),
+    ("Kjolar", ("kjol", "kjolar", "skirt", "skirts", "maxi", "midi", "mini")),
     ("Shorts", ("shorts", "short")),
-    ("Skor", ("skor", "sko", "shoes", "shoe", "sneakers", "sneaker", "boots", "stövlar", "stövel", "kängor", "känga", "sandaler", "sandal", "loafers", "pumps", "ballerinaskor", "tofflor")),
-    ("Väskor", ("väskor", "väska", "bags", "bag", "handväskor", "ryggsäckar", "backpacks", "plånböcker")),
-    ("Accessoarer", ("accessoarer", "accessories", "smycken", "jewelry", "klockor", "watches", "halsdukar", "hattar", "bälten", "solglasögon")),
+    ("Skor", ("skor", "sko", "shoes", "shoe", "sneakers", "sneaker", "boots", "stövlar", "stövel", "kängor", "känga", "sandaler", "sandal", "loafers", "pumps", "ballerinaskor", "tofflor", "footwear", "flats", "heels", "mules", "platforms", "slip ons")),
+    ("Väskor", ("väskor", "väska", "bags", "bag", "handväskor", "ryggsäckar", "backpacks", "plånböcker", "clutches", "messengers satchels", "luggage travel")),
+    ("Accessoarer", ("accessoarer", "accessories", "smycken", "jewelry", "klockor", "watches", "halsdukar", "hattar", "bälten", "solglasögon", "belts", "glasses", "gloves", "scarves", "hats", "sunglasses", "necklaces", "rings", "wallets", "ties pocketsquares")),
     ("Underkläder", ("underkläder", "underwear", "lingerie", "bh", "bh:ar", "strumpor")),
     ("Badkläder", ("badkläder", "swimwear", "bikini", "bikinis", "baddräkt")),
     ("Sportkläder", ("sportkläder", "sportswear", "activewear", "träningskläder", "sportkläder", "fotbollsskor")),
@@ -166,7 +169,7 @@ def merge_market_categories(raw_categories:list[dict[str,str]])->list[dict[str,s
     order={name:index for index,(name,_) in enumerate(CATEGORY_GROUPS)}
     result=[]
     for name,sources in sorted(grouped.items(),key=lambda entry:(order.get(entry[0],len(order)),entry[0].casefold())):
-        source_labels=", ".join(source for source in ("Vinted","Plick","Sellpy","Tradera") if source in sources)
+        source_labels=", ".join(source for source in ("Vinted","Plick","Sellpy","Tradera","Depop","Grailed") if source in sources)
         result.append({"id":name,"value":name,"title":name,"label":f"{name} · {source_labels}" if source_labels else name})
     return result
 
@@ -618,6 +621,177 @@ def sellpy_default(name:str)->str:
     return secret_or_env(name) or (SELLPY_DEFAULTS["application_id"] if name=="SELLPY_ALGOLIA_APP_ID" else SELLPY_DEFAULTS["search_key"])
 
 
+def grailed_default(name:str)->str:
+    if secret_or_env(name):
+        return str(secret_or_env(name))
+    return GRAILED_DEFAULTS["application_id"] if name=="GRAILED_ALGOLIA_APP_ID" else GRAILED_DEFAULTS["search_key"]
+
+
+def grailed_api_search(index:str,body:dict[str,Any])->dict[str,Any]:
+    app_id=grailed_default("GRAILED_ALGOLIA_APP_ID")
+    key=grailed_default("GRAILED_ALGOLIA_SEARCH_KEY")
+    try:
+        response=httpx.post(
+            f"https://{app_id}-dsn.algolia.net/1/indexes/{index}/query",
+            headers={"X-Algolia-Application-Id":app_id,"X-Algolia-API-Key":key,"Content-Type":"application/json"},
+            json=body,timeout=20,
+        )
+        response.raise_for_status()
+        data=response.json()
+        if not isinstance(data,dict):
+            raise RuntimeError("Graileds sök-API returnerade ett oväntat svar.")
+        return data
+    except RuntimeError:
+        raise
+    except (httpx.HTTPError,ValueError) as exc:
+        raise RuntimeError(f"Graileds sökning misslyckades: {exc}") from exc
+
+
+def grailed_condition_values(values:list[str])->list[str]:
+    result=[]
+    for value in values:
+        label=normalize_category(value)
+        if any(token in label for token in ("ny", "new", "tag")):
+            result.append("is_new")
+        elif any(token in label for token in ("mycketbra", "gently", "excellent")):
+            result.append("is_gently_used")
+        elif any(token in label for token in ("slitet", "worn", "fair")):
+            result.append("is_worn")
+        elif any(token in label for token in ("bra", "gott", "used", "begagn")):
+            result.append("is_used")
+        elif any(token in label for token in ("okänt", "okant", "unspecified")):
+            result.append("is_not_specified")
+    return list(dict.fromkeys(result))
+
+
+def grailed_color_values(values:list[str])->list[str]:
+    aliases={"svart":"black","vit":"white","grå":"gray","gra":"gray","blå":"blue","beige":"beige","brun":"brown","grön":"green","gron":"green","röd":"red","rod":"red","rosa":"pink","lila":"purple","gul":"yellow","orange":"orange","flerfärgad":"multi","flerfargad":"multi","silver":"silver","guld":"gold"}
+    return list(dict.fromkeys(aliases.get(str(value).casefold(),str(value).casefold()) for value in values))
+
+
+def grailed_department_values(values:list[str])->list[str]:
+    aliases={"herr":"menswear","men":"menswear","menswear":"menswear","dam":"womenswear","women":"womenswear","womenswear":"womenswear"}
+    return list(dict.fromkeys(aliases[value.casefold()] for value in values if value.casefold() in aliases))
+
+
+def grailed_size_values(values:list[str])->list[str]:
+    result=[]
+    for value in values:
+        normalized=str(value).strip().casefold()
+        if normalized.startswith("w") and normalized[1:].isdigit():
+            normalized=normalized[1:]
+        elif normalized.startswith("eu ") and normalized[3:].isdigit():
+            normalized=normalized[3:]
+        result.append(normalized)
+    return list(dict.fromkeys(result))
+
+
+def grailed_facets(query:str="")->dict[str,dict[str,int]]:
+    data=grailed_api_search("Listing_by_heat_production",{"query":query,"hitsPerPage":0,"facets":["category_path","size","condition","color","department","strata"],"maxValuesPerFacet":1000})
+    return data.get("facets",{}) if isinstance(data.get("facets"),dict) else {}
+
+
+def grailed_filter_options(query:str="")->dict[str,Any]:
+    facets=grailed_facets(query)
+    raw_categories=[]
+    for path in facets.get("category_path",{}):
+        label=str(path).replace("."," > ").replace("_"," ")
+        title=label.split(" > ")[-1]
+        if category_name(title) in {name for name,_ in CATEGORY_GROUPS}:
+            raw_categories.append({"platform":"Grailed","title":title,"label":label})
+    condition_names={"is_new":"Ny","is_gently_used":"Mycket bra","is_used":"Bra","is_worn":"Slitet","is_not_specified":"Okänt skick"}
+    color_names={"black":"Svart","white":"Vit","gray":"Grå","blue":"Blå","beige":"Beige","brown":"Brun","green":"Grön","red":"Röd","pink":"Rosa","purple":"Lila","yellow":"Gul","orange":"Orange","multi":"Flerfärgad","silver":"Silver","gold":"Guld"}
+    return {
+        "categories":raw_categories,
+        "options":{
+            "size":[{"id":value,"title":value.upper() if value in {"xs","s","m","l","xl","xxl","xxs"} else value,"label":value.upper() if value in {"xs","s","m","l","xl","xxl","xxs"} else value} for value in facets.get("size",{})],
+            "status":[{"id":value,"title":condition_names.get(value,value),"label":condition_names.get(value,value)} for value in facets.get("condition",{})],
+            "color":[{"id":value,"title":color_names.get(value,value.title()),"label":color_names.get(value,value.title())} for value in facets.get("color",{})],
+            "gender":[{"id":value,"title":"Herr" if value=="menswear" else "Dam","label":"Herr" if value=="menswear" else "Dam"} for value in facets.get("department",{}) if value in {"menswear","womenswear"}],
+            "special_categories":[{"id":value,"title":value.title(),"label":value.title()} for value in facets.get("strata",{})],
+        },
+    }
+
+
+def grailed_search(filters:dict[str,Any],sort:str="newest")->list[dict[str,Any]]:
+    query=" ".join(str(x).strip() for x in filters.get("keywords",[]) if str(x).strip())
+    facet_filters=[]
+    applied=[]
+    def add_facet(attribute:str,values:list[str]):
+        cleaned=list(dict.fromkeys(str(value).strip() for value in values if str(value).strip()))
+        if cleaned:
+            facet_filters.append([f"{attribute}:{value}" for value in cleaned])
+    brands=[str(x).strip() for x in filters.get("brands",[]) if str(x).strip()]
+    add_facet("designers.name",brands)
+    if brands: applied.append("brands")
+    sizes=grailed_size_values(filters.get("sizes",[]))
+    add_facet("size",sizes)
+    if sizes: applied.append("sizes")
+    conditions=grailed_condition_values(filters.get("conditions",[]))
+    add_facet("condition",conditions)
+    if conditions: applied.append("conditions")
+    colors=grailed_color_values(filters.get("colors",[]))
+    add_facet("color",colors)
+    if colors: applied.append("colors")
+    departments=grailed_department_values(filters.get("genders",[]))
+    add_facet("department",departments)
+    if departments: applied.append("genders")
+    special_values=[]
+    for value in filters.get("special_categories",[]):
+        normalized=str(value).strip().casefold()
+        if normalized in {"hype","basic","grailed","sartorial"}:
+            special_values.append(normalized)
+    add_facet("strata",special_values)
+    if special_values: applied.append("special_categories")
+    selected_categories=[str(x).strip() for x in filters.get("categories",[]) if str(x).strip()]
+    if selected_categories:
+        # Discover Grailed's native category paths and select the paths that map
+        # to the user's shared category names. This keeps mixed filters aligned.
+        paths=grailed_facets(query).get("category_path",{})
+        matched_paths=[]
+        for path in paths:
+            native=str(path).replace("."," > ").replace("_"," ")
+            if any(category_matches(selected,native) for selected in selected_categories):
+                matched_paths.append(str(path))
+        if matched_paths:
+            add_facet("category_path",matched_paths)
+            applied.append("categories")
+    numeric_filters=[]
+    price_rate=sek_rate("USD")
+    if filters.get("price_min") not in (None,""):
+        numeric_filters.append(f"price >= {float(filters['price_min'])/price_rate:.2f}")
+    if filters.get("price_max") not in (None,""):
+        numeric_filters.append(f"price <= {float(filters['price_max'])/price_rate:.2f}")
+    index=GRAILED_INDEXES.get(sort,"Listing_by_heat_production")
+    hits=[]
+    # Fetch several pages so the one-minute monitor can catch busy searches.
+    for page in range(3):
+        body={"query":query,"page":page,"hitsPerPage":100,"attributesToRetrieve":["objectID","title","price","created_at","category","category_path","department","designers","size","color","condition","sold","cover_photo","location","strata"],"attributesToHighlight":[]}
+        if facet_filters: body["facetFilters"]=facet_filters
+        if numeric_filters: body["numericFilters"]=numeric_filters
+        data=grailed_api_search(index,body)
+        batch=data.get("hits",[])
+        hits.extend(batch if isinstance(batch,list) else [])
+        if page+1>=int(data.get("nbPages",1)) or not batch: break
+    out=[]
+    for item in hits:
+        item_id=item.get("objectID")
+        title=str(item.get("title") or "").strip()
+        if not item_id or not title or item.get("sold") is True: continue
+        price=item.get("price")
+        try: price=round(float(price)*price_rate,2) if price is not None else None
+        except (TypeError,ValueError): price=None
+        photo=item.get("cover_photo") or {}
+        image=photo.get("url") or photo.get("image_url") if isinstance(photo,dict) else photo
+        slug=item.get("slug")
+        url=item.get("url") or (f"https://www.grailed.com/listings/{item_id}" if item_id else None)
+        designers=item.get("designers") or []
+        brand=", ".join(str(x.get("name")) for x in designers if isinstance(x,dict) and x.get("name")) if isinstance(designers,list) else str(designers)
+        native_category=str(item.get("category_path") or item.get("category") or "").replace("."," > ").replace("_"," ")
+        out.append({"platform":"Grailed","source_id":str(item_id),"title":title,"price":price,"currency":"SEK","image":image,"url":url,"brand":brand or None,"size":item.get("size"),"condition":item.get("condition"),"color":item.get("color"),"material":None,"category":native_category,"gender":item.get("department"),"status":"unknown","_filters_applied":applied})
+    return out
+
+
 def sellpy_api_search(query:str,index:str,body:dict[str,Any])->dict[str,Any]:
     app_id=sellpy_default("SELLPY_ALGOLIA_APP_ID")
     key=sellpy_default("SELLPY_ALGOLIA_SEARCH_KEY")
@@ -783,8 +957,129 @@ def json_feed_search(platform: str, filters: dict[str, Any]) -> list[dict[str, A
     return out
 
 
+def depop_size_ids(labels:list[str],api_key:str)->list[str]:
+    """Resolve common size labels to Depop's documented size-set.size IDs."""
+    global DEPOP_SIZE_CACHE
+    if not DEPOP_SIZE_CACHE or time.monotonic()-DEPOP_SIZE_CACHE[0]>=21600:
+        try:
+            response=httpx.get("https://api.api.sh/depop/v1/sizes",headers={"Accept":"application/json","x-api-key":api_key},timeout=30)
+            response.raise_for_status()
+            data=response.json()
+        except (httpx.HTTPError,ValueError) as exc:
+            raise RuntimeError(f"Depop storlekslista kunde inte hämtas: {exc}") from exc
+        mapping:dict[str,list[str]]={}
+        def walk(nodes:list[Any],size_set:str|None=None):
+            for node in nodes:
+                if not isinstance(node,dict): continue
+                node_id=str(node.get("id") or "")
+                children=node.get("children") or []
+                active_set=node_id if node_id.endswith("-sizes") else size_set
+                if children:
+                    walk(children,active_set)
+                elif active_set and node_id:
+                    name=str(node.get("name") or node_id)
+                    mapping.setdefault(normalize_category(name),[]).append(f"{active_set}.{node_id}")
+        walk(data.get("sizes",[]) if isinstance(data,dict) else [])
+        DEPOP_SIZE_CACHE=(time.monotonic(),mapping)
+    mapping=DEPOP_SIZE_CACHE[1]
+    ids=[]
+    for label in labels:
+        key=normalize_category(label)
+        ids.extend(mapping.get(key,[]))
+    return list(dict.fromkeys(ids))
+
+
+def depop_apish_search(filters:dict[str,Any],sort:str="newest")->list[dict[str,Any]]:
+    """Search Depop through API.SH's documented public-data endpoint.
+
+    API.SH operates the public-site connector; this is not a Depop-issued key.
+    A user-provided JSON feed takes precedence over this adapter.
+    """
+    api_key=secret_or_env("DEPOP_API_KEY")
+    if not api_key: return []
+    query=" ".join(str(x).strip() for x in filters.get("keywords",[]) if str(x).strip())
+    params:dict[str,str]={"q":query,"country":"us","limit":"100"}
+    if sort=="cheapest": params["sort"]="price_low"
+    elif sort=="expensive": params["sort"]="price_high"
+    applied=[]
+    brands=[str(x).strip() for x in filters.get("brands",[]) if str(x).strip()]
+    if brands:
+        def slugify(value:str)->str:
+            normalized=unicodedata.normalize("NFKD",value).encode("ascii","ignore").decode().casefold()
+            return "-".join(part for part in "".join(ch if ch.isalnum() else " " for ch in normalized).split() if part)
+        params["brands"]=",".join(slugify(x) for x in brands)
+        applied.append("brands")
+    sizes=[str(x).strip() for x in filters.get("sizes",[]) if str(x).strip()]
+    if sizes:
+        size_ids=depop_size_ids(sizes,api_key)
+        if size_ids:
+            params["sizes"]=",".join(size_ids)
+            applied.append("sizes")
+    conditions=[]
+    for value in filters.get("conditions",[]):
+        label=normalize_category(value)
+        if any(x in label for x in ("ny", "new", "tag")): conditions.append("brand_new")
+        elif any(x in label for x in ("mycketbra","excellent","like new")): conditions.append("used_like_new")
+        elif any(x in label for x in ("fair","slitet")): conditions.append("used_fair")
+        elif any(x in label for x in ("bra","gott","used","begagn")): conditions.append("used_good")
+    if conditions:
+        params["condition"]=",".join(dict.fromkeys(conditions)); applied.append("conditions")
+    colors=grailed_color_values(filters.get("colors",[]))
+    if colors:
+        params["colours"]=",".join(colors); applied.append("colors")
+    groups_by_shared={
+        "Tröjor & hoodies":["tops"],"Jeans & byxor":["bottoms"],"Skjortor & blusar":["tops"],
+        "T-shirts & toppar":["tops"],"Jackor & ytterkläder":["outerwear"],"Klänningar":["dresses"],
+        "Kjolar":["bottoms"],"Shorts":["bottoms"],"Skor":["footwear"],"Väskor":["accessories"],
+        "Accessoarer":["accessories"],"Underkläder":["underwear"],"Badkläder":["swimwear"],
+        "Sportkläder":["sportswear"],"Hem & inredning":["home"],"Elektronik":["electronics"],
+        "Skönhet":["beauty"],"Böcker & media":["media"],"Leksaker & spel":["toys"],
+    }
+    groups=[]
+    for selected in filters.get("categories",[]):
+        canonical=category_name(str(selected))
+        groups.extend(groups_by_shared.get(canonical,[]))
+    if groups:
+        params["groups"]=",".join(dict.fromkeys(groups)); applied.append("categories")
+    gender_map={"herr":"male","dam":"female","unisex":"unisex"}
+    genders=[gender_map[x.casefold()] for x in filters.get("genders",[]) if x.casefold() in gender_map]
+    if len(genders)==1: params["gender"]=genders[0]; applied.append("genders")
+    rate=sek_rate("USD")
+    if filters.get("price_min") not in (None,""): params["price_min"]=str(round(float(filters["price_min"])/rate,2)); applied.append("price_min")
+    if filters.get("price_max") not in (None,""): params["price_max"]=str(round(float(filters["price_max"])/rate,2)); applied.append("price_max")
+    try:
+        response=httpx.get("https://api.api.sh/depop/v1/search",params=params,headers={"Accept":"application/json","x-api-key":api_key},timeout=30)
+        response.raise_for_status()
+        data=response.json()
+    except (httpx.HTTPError,ValueError) as exc:
+        raise RuntimeError(f"Depop API.SH-sökning misslyckades: {exc}") from exc
+    rows=data.get("items",[]) if isinstance(data,dict) else []
+    out=[]
+    for item in rows if isinstance(rows,list) else []:
+        if not isinstance(item,dict): continue
+        item_id=item.get("id")
+        title=str(item.get("title") or item.get("description") or "").strip()
+        url=item.get("url") or (f"https://www.depop.com/products/{item.get('slug')}/" if item.get("slug") else None)
+        if not item_id or not title or not url: continue
+        try:
+            amount=float(item.get("price")) if item.get("price") is not None else None
+            amount=round(amount*sek_rate(str(item.get("currency") or "USD")),2) if amount is not None else None
+        except (TypeError,ValueError): amount=None
+        sizes=item.get("sizes") or []
+        colours=item.get("colours") or []
+        category=" > ".join(str(x) for x in (item.get("group"),item.get("product_type")) if x)
+        brand=item.get("brand")
+        if brand and isinstance(brand,dict): brand=brand.get("name")
+        sold=item.get("sold") is True or str(item.get("status","")).casefold() in {"sold","sold_out","status_sold"}
+        out.append({"platform":"Depop","source_id":str(item_id),"title":title,"price":amount,"currency":"SEK","image":item.get("image") or (item.get("images") or [None])[0],"url":str(url),"brand":brand,"size":", ".join(str(x) for x in sizes) if isinstance(sizes,list) else sizes,"condition":item.get("condition"),"color":", ".join(str(x) for x in colours) if isinstance(colours,list) else colours,"material":None,"category":category,"gender":item.get("gender"),"status":"sold" if sold else "unknown","_filters_applied":applied})
+    return out
+
+
 def search_platform(platform: str, filters: dict[str, Any], sort: str = "newest") -> list[dict[str, Any]]:
     if platform == "Tradera": return tradera_search(filters,sort)
+    if platform=="Grailed":
+        if secret_or_env("GRAILED_FEED_URL"): return json_feed_search(platform,filters)
+        return grailed_search(filters,sort)
     if platform=="Vinted":
         if secret_or_env("VINTED_FEED_URL"): return json_feed_search(platform,filters)
         return vinted_search(filters,sort)
@@ -794,6 +1089,9 @@ def search_platform(platform: str, filters: dict[str, Any], sort: str = "newest"
     if platform=="Sellpy":
         if secret_or_env("SELLPY_FEED_URL"): return json_feed_search(platform,filters)
         return sellpy_search(filters,sort)
+    if platform=="Depop":
+        if secret_or_env("DEPOP_FEED_URL"): return json_feed_search(platform,filters)
+        return depop_apish_search(filters,sort)
     if platform in PLATFORM_KEYS: return json_feed_search(platform, filters)
     return []
 
@@ -887,7 +1185,7 @@ def home(request:Request):
         s["filters"]=json.loads(s["filters"])
         with db() as c: item=c.execute("SELECT * FROM items WHERE search_id=? AND status!='sold' ORDER BY first_seen DESC LIMIT 1",(s["id"],)).fetchone()
         s["preview"]=dict(item) if item else None
-    return templates.TemplateResponse(request,"index.html",{"searches":searches,"platforms":PLATFORMS,"sellpy_defaults":{"application_id":sellpy_default("SELLPY_ALGOLIA_APP_ID"),"search_key":sellpy_default("SELLPY_ALGOLIA_SEARCH_KEY")},"tradera_ready":bool(os.getenv("TRADERA_APP_ID") and os.getenv("TRADERA_APP_KEY"))})
+    return templates.TemplateResponse(request,"index.html",{"searches":searches,"platforms":PLATFORMS,"sellpy_defaults":{"application_id":sellpy_default("SELLPY_ALGOLIA_APP_ID"),"search_key":sellpy_default("SELLPY_ALGOLIA_SEARCH_KEY")},"grailed_defaults":{"application_id":grailed_default("GRAILED_ALGOLIA_APP_ID"),"search_key":grailed_default("GRAILED_ALGOLIA_SEARCH_KEY")},"tradera_ready":bool(os.getenv("TRADERA_APP_ID") and os.getenv("TRADERA_APP_KEY"))})
 
 @app.get("/api/searches")
 def list_searches():
@@ -958,17 +1256,18 @@ def vinted_filter_options_api(query:str="",categories:str=""):
 @app.get("/api/market-filter-options")
 def market_filter_options_api(markets:str="",query:str="",categories:str=""):
     selected={x.strip().casefold() for x in markets.split("||") if x.strip()}
-    platforms={"vinted sverige":"Vinted","plick sverige":"Plick","sellpy sverige":"Sellpy","tradera sverige":"Tradera","depop":"Depop"}
+    platforms={"vinted sverige":"Vinted","plick sverige":"Plick","sellpy sverige":"Sellpy","tradera sverige":"Tradera","depop":"Depop","grailed":"Grailed"}
     wanted={platforms[x] for x in selected if x in platforms}
     selected_categories=[x.strip() for x in categories.split("||") if x.strip()]
-    result={"categories":[],"options":{"size":[],"status":[],"color":[],"material":[],"gender":[]}}
+    result={"categories":[],"options":{"size":[],"status":[],"color":[],"material":[],"gender":[],"special_categories":[]}}
     raw_categories=[]
     def add(group,items):
-        seen={str(x.get("label") or x.get("title") or "").casefold() for x in result[group]}
+        target=result["options"][group]
+        seen={str(x.get("label") or x.get("title") or "").casefold() for x in target}
         for item in items:
             label=str(item.get("label") or item.get("title") or "")
             if label and label.casefold() not in seen:
-                result[group].append({"id":str(item.get("id",label)),"title":str(item.get("title",label)),"label":label})
+                target.append({"id":str(item.get("id",label)),"title":str(item.get("title",label)),"label":label})
                 seen.add(label.casefold())
     try:
         if "Vinted" in wanted:
@@ -1014,7 +1313,12 @@ def market_filter_options_api(markets:str="",query:str="",categories:str=""):
                     result["options"]["gender"].append({"id":value,"title":value,"label":value}); seen.add(value.casefold())
         if "Tradera" in wanted:
             raw_categories.extend({"platform":"Tradera",**item} for item in tradera_category_tree() if item.get("leaf"))
-        if "Depop" in wanted and secret_or_env("DEPOP_FEED_URL"):
+        if "Grailed" in wanted:
+            grailed_options=grailed_filter_options(query[:160])
+            raw_categories.extend(grailed_options.get("categories",[]))
+            for option_group in ("size","status","color","gender","special_categories"):
+                add(option_group,grailed_options.get("options",{}).get(option_group,[]))
+        if "Depop" in wanted and (secret_or_env("DEPOP_FEED_URL") or secret_or_env("DEPOP_API_KEY")):
             raw_categories.extend({"platform":"Depop","title":name,"label":name} for name,_ in CATEGORY_GROUPS)
         result["categories"]=merge_market_categories(raw_categories)
         return result
@@ -1030,7 +1334,8 @@ def status():
         elif p=="Vinted": states[p]="ready (Vinted Sverige)" if not secret_or_env("VINTED_FEED_URL") else "configured (custom feed)"
         elif p=="Plick": states[p]="ready (Plick Sverige)" if not secret_or_env("PLICK_FEED_URL") else "configured (custom feed)"
         elif p=="Sellpy": states[p]="ready (Sellpy Sverige)" if not secret_or_env("SELLPY_FEED_URL") else "configured (custom feed)"
-        elif p=="Depop": states[p]="configured (market search feed)" if secret_or_env("DEPOP_FEED_URL") else "requires an approved marketplace search API/feed"
+        elif p=="Depop": states[p]="configured (authorized JSON feed)" if secret_or_env("DEPOP_FEED_URL") else "connected via API.SH" if secret_or_env("DEPOP_API_KEY") else "requires API.SH API key or a Depop-approved JSON search feed (direct endpoint returns HTTP 403)"
+        elif p=="Grailed": states[p]="ready (live Grailed public search index)" if grailed_default("GRAILED_ALGOLIA_SEARCH_KEY") else "requires a Grailed search key"
         elif p in PLATFORM_KEYS:
             prefix=PLATFORM_KEYS[p]
             states[p]="configured (custom feed)" if secret_or_env(f"{prefix}_FEED_URL") else "requires a JSON API/feed endpoint"
@@ -1065,7 +1370,7 @@ def save_general(payload: dict[str, Any]):
 
 @app.put("/api/settings/keys")
 def save_api_keys(payload: dict[str, Any]):
-    allowed = {"TRADERA_APP_ID", "TRADERA_APP_KEY", "SELLPY_ALGOLIA_APP_ID", "SELLPY_ALGOLIA_SEARCH_KEY"} | {f"{prefix}_{suffix}" for prefix in PLATFORM_KEYS.values() for suffix in ("API_KEY","FEED_URL")}
+    allowed = {"TRADERA_APP_ID", "TRADERA_APP_KEY", "SELLPY_ALGOLIA_APP_ID", "SELLPY_ALGOLIA_SEARCH_KEY", "GRAILED_ALGOLIA_APP_ID", "GRAILED_ALGOLIA_SEARCH_KEY"} | {f"{prefix}_{suffix}" for prefix in PLATFORM_KEYS.values() for suffix in ("API_KEY","FEED_URL")}
     cipher = fernet()
     with db() as c:
         for name in allowed:
@@ -1080,7 +1385,7 @@ def save_api_keys(payload: dict[str, Any]):
 
 @app.delete("/api/settings/keys/{name}")
 def delete_api_key(name: str):
-    allowed = {"TRADERA_APP_ID", "TRADERA_APP_KEY", "SELLPY_ALGOLIA_APP_ID", "SELLPY_ALGOLIA_SEARCH_KEY"} | {f"{prefix}_{suffix}" for prefix in PLATFORM_KEYS.values() for suffix in ("API_KEY","FEED_URL")}
+    allowed = {"TRADERA_APP_ID", "TRADERA_APP_KEY", "SELLPY_ALGOLIA_APP_ID", "SELLPY_ALGOLIA_SEARCH_KEY", "GRAILED_ALGOLIA_APP_ID", "GRAILED_ALGOLIA_SEARCH_KEY"} | {f"{prefix}_{suffix}" for prefix in PLATFORM_KEYS.values() for suffix in ("API_KEY","FEED_URL")}
     if name not in allowed:
         raise HTTPException(404, "Nyckeln hittades inte")
     with db() as c:
