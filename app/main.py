@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 import sqlite3
+import time
 from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -18,7 +19,9 @@ from fastapi import Request
 ROOT = Path(__file__).resolve().parent
 DB_PATH = os.getenv("DATABASE_PATH", str(ROOT.parent / "market-search.db"))
 PLATFORMS = ["Vinted", "Plick", "Sellpy", "Depop", "Grailed", "Vestiaire Collective", "Tradera", "Ekvinta", "Unmarket", "Loopi", "Nucha", "Thrift+"]
+PLATFORM_KEYS = {"Vinted":"VINTED", "Plick":"PLICK", "Sellpy":"SELLPY", "Depop":"DEPOP", "Grailed":"GRAILED", "Vestiaire Collective":"VESTIAIRE", "Ekvinta":"EKVINTA", "Unmarket":"UNMARKET", "Loopi":"LOOPI", "Nucha":"NUCHA", "Thrift+":"THRIFTPLUS"}
 DB_LOCK = asyncio.Lock()
+FX_CACHE: dict[str,tuple[float,float]] = {}
 GENERAL_DEFAULTS = {"theme": "dark", "default_interval_seconds": 60}
 
 
@@ -43,7 +46,16 @@ def init_db():
         CREATE TABLE IF NOT EXISTS searches(id INTEGER PRIMARY KEY, name TEXT NOT NULL, filters TEXT NOT NULL, platforms TEXT NOT NULL, markets TEXT NOT NULL, sort TEXT NOT NULL DEFAULT 'newest', interval_seconds INTEGER NOT NULL DEFAULT 60, last_poll REAL NOT NULL DEFAULT 0, created_at TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS items(id INTEGER PRIMARY KEY, search_id INTEGER NOT NULL, platform TEXT NOT NULL, source_id TEXT NOT NULL, title TEXT NOT NULL, price REAL, currency TEXT NOT NULL DEFAULT 'SEK', image TEXT, url TEXT NOT NULL, brand TEXT, size TEXT, condition TEXT, color TEXT, material TEXT, status TEXT NOT NULL DEFAULT 'unknown', first_seen TEXT NOT NULL, last_seen TEXT NOT NULL, notified INTEGER NOT NULL DEFAULT 0, UNIQUE(platform,source_id));
         CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS connector_status(platform TEXT PRIMARY KEY,state TEXT NOT NULL,message TEXT NOT NULL,checked_at TEXT NOT NULL);
         """)
+        sql=c.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='items'").fetchone()[0]
+        if "UNIQUE(platform,source_id)" in sql.replace(" ",""):
+            c.executescript("""
+            ALTER TABLE items RENAME TO items_old;
+            CREATE TABLE items(id INTEGER PRIMARY KEY, search_id INTEGER NOT NULL, platform TEXT NOT NULL, source_id TEXT NOT NULL, title TEXT NOT NULL, price REAL, currency TEXT NOT NULL DEFAULT 'SEK', image TEXT, url TEXT NOT NULL, brand TEXT, size TEXT, condition TEXT, color TEXT, material TEXT, status TEXT NOT NULL DEFAULT 'unknown', first_seen TEXT NOT NULL, last_seen TEXT NOT NULL, notified INTEGER NOT NULL DEFAULT 0, UNIQUE(search_id,platform,source_id));
+            INSERT INTO items SELECT * FROM items_old;
+            DROP TABLE items_old;
+            """)
         c.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('general',?)", (json.dumps(GENERAL_DEFAULTS),))
 
 
@@ -72,25 +84,118 @@ def get_secret(name: str) -> str | None:
 def now(): return datetime.now(timezone.utc).isoformat()
 
 
-def tradera_search(filters: dict[str, Any]) -> list[dict[str, Any]]:
+def tradera_search(filters: dict[str, Any], sort: str = "newest") -> list[dict[str, Any]]:
     app_id = get_secret("TRADERA_APP_ID") or os.getenv("TRADERA_APP_ID")
     app_key = get_secret("TRADERA_APP_KEY") or os.getenv("TRADERA_APP_KEY")
     if not app_id or not app_key: return []
-    query = " ".join(filters.get("keywords", []))
-    if not query: query = " ".join(filters.get("brands", [])) or "kläder"
+    query = " ".join(filters.get("keywords", []) + filters.get("brands", [])) or "kläder"
+    order_by={"newest":"StartDateDescending","cheapest":"PriceAscending","expensive":"PriceDescending"}.get(sort,"StartDateDescending")
+    body={"searchWords":query,"mode":"Or","itemStatus":"Active","orderBy":order_by,"itemsPerPage":240,"pageNumber":1}
+    if filters.get("price_min") not in (None,""): body["priceMinimum"]=int(float(filters["price_min"]))
+    if filters.get("price_max") not in (None,""): body["priceMaximum"]=int(float(filters["price_max"]))
+    conditions=[str(x).casefold() for x in filters.get("conditions",[])]
+    if conditions and all(any(word in x for word in ("ny","new")) for x in conditions): body["itemCondition"]="OnlyNew"
+    elif conditions and all(any(word in x for word in ("bra","begagn","second hand","gott")) for x in conditions): body["itemCondition"]="OnlySecondHand"
     try:
         with httpx.Client(timeout=15) as client:
-            res = client.get("https://api.tradera.com/v4/search", params={"query": query}, headers={"X-App-Id": app_id,"X-App-Key":app_key})
+            res = client.post("https://api.tradera.com/v4/search/advanced", json=body, headers={"X-App-Id": app_id,"X-App-Key":app_key})
             res.raise_for_status()
             data = res.json()
-    except (httpx.HTTPError, ValueError): return []
+    except (httpx.HTTPError, ValueError) as exc: raise RuntimeError(f"Tradera API-fel: {exc}") from exc
+    # v4 returns { items: SearchItem[], errors: [...] }; the item field names
+    # are id, shortDescription, buyItNowPrice, maxBid, thumbnailLink,
+    # endDate, isEnded and itemUrl.
     rows = data if isinstance(data,list) else data.get("items",data.get("results",[]))
     out=[]
     for x in rows:
-        title=str(x.get("title") or x.get("name") or "")
-        price=x.get("price") or x.get("buyItNowPrice") or x.get("currentBid")
-        out.append({"platform":"Tradera","source_id":str(x.get("itemId") or x.get("id") or x.get("url")),"title":title,"price":float(price) if price is not None else None,"currency":"SEK","image":x.get("thumbnail") or x.get("imageUrl") or x.get("image"),"url":x.get("url") or ("https://www.tradera.com/item/"+str(x.get("itemId"))),"brand":x.get("brand"),"size":x.get("size"),"condition":x.get("condition"),"color":x.get("color"),"material":x.get("material"),"status":"active" if x.get("isSold") is False else "unknown"})
+        title=str(x.get("shortDescription") or x.get("title") or x.get("name") or "")
+        price=x.get("buyItNowPrice") if x.get("buyItNowPrice") is not None else x.get("maxBid",x.get("price"))
+        item_id=x.get("id") or x.get("itemId")
+        url=x.get("itemUrl") or x.get("url") or (f"https://www.tradera.com/item/{item_id}" if item_id else "")
+        if not item_id or not url or not title: continue
+        image_links=x.get("imageLinks") or []
+        image=x.get("thumbnailLink") or x.get("thumbnail") or x.get("imageUrl") or x.get("image")
+        if not image and image_links: image=image_links[0].get("url") or image_links[0].get("imageUrl")
+        # Tradera reports ended, not necessarily sold. Keep the requested
+        # conservative state until the API confirms a completed sale.
+        out.append({"platform":"Tradera","source_id":str(item_id),"title":title,"price":float(price) if price is not None else None,"currency":"SEK","image":image,"url":url,"brand":x.get("brand"),"size":x.get("size"),"condition":x.get("condition"),"color":x.get("color"),"material":x.get("material"),"status":"unknown"})
     return out
+
+
+def secret_or_env(name: str) -> str | None:
+    return get_secret(name) or os.getenv(name)
+
+
+def sek_rate(currency: str) -> float:
+    currency=currency.upper()
+    if currency=="SEK": return 1.0
+    cached=FX_CACHE.get(currency)
+    if cached and time.monotonic()-cached[1]<3600: return cached[0]
+    try:
+        response=httpx.get("https://api.frankfurter.dev/v1/latest",params={"base":currency,"symbols":"SEK"},timeout=10)
+        response.raise_for_status()
+        rate=float(response.json()["rates"]["SEK"])
+        FX_CACHE[currency]=(rate,time.monotonic())
+        return rate
+    except (httpx.HTTPError,ValueError,KeyError,TypeError) as exc:
+        raise RuntimeError(f"Valutakurs {currency}->SEK kunde inte hämtas; annonspriset visas inte felaktigt som kronor.") from exc
+
+
+def json_feed_search(platform: str, filters: dict[str, Any]) -> list[dict[str, Any]]:
+    """Fetch a user-configured JSON search endpoint; never fabricate listings.
+
+    URL templates can contain {query}, {keywords}, {brands}, {category},
+    {size}, {condition}, {color}, {material}, {min_price}, {max_price}.
+    API keys are sent as Bearer auth and X-API-Key.
+    """
+    prefix=PLATFORM_KEYS[platform]
+    endpoint=secret_or_env(f"{prefix}_FEED_URL")
+    if not endpoint: return []
+    if not endpoint.startswith(("https://","http://")):
+        raise RuntimeError(f"{platform}: endpointen måste börja med http:// eller https://")
+    values={
+        "query":" ".join(filters.get("keywords",[]) + filters.get("brands",[])),
+        "keywords":" ".join(filters.get("keywords",[])), "brands":" ".join(filters.get("brands",[])),
+        "category":" ".join(filters.get("categories",[])), "size":" ".join(filters.get("sizes",[])),
+        "condition":" ".join(filters.get("conditions",[])), "color":" ".join(filters.get("colors",[])),
+        "material":" ".join(filters.get("materials",[])), "min_price":filters.get("price_min", ""), "max_price":filters.get("price_max", "")
+    }
+    from urllib.parse import quote
+    url=endpoint
+    for key,value in values.items(): url=url.replace("{"+key+"}",quote(str(value)))
+    api_key=secret_or_env(f"{prefix}_API_KEY")
+    headers={"Accept":"application/json"}
+    if api_key: headers.update({"Authorization":f"Bearer {api_key}","X-API-Key":api_key})
+    try:
+        with httpx.Client(timeout=20, follow_redirects=True) as client:
+            response=client.get(url,headers=headers)
+            response.raise_for_status()
+            data=response.json()
+    except (httpx.HTTPError, ValueError) as exc:
+        raise RuntimeError(f"{platform}: feed/API-fel: {exc}") from exc
+    rows=data if isinstance(data,list) else data.get("items",data.get("results",data.get("listings",[]))) if isinstance(data,dict) else []
+    out=[]
+    for x in rows:
+        if not isinstance(x,dict): continue
+        source_id=x.get("id") or x.get("itemId") or x.get("listing_id")
+        title=x.get("title") or x.get("name")
+        url=x.get("url") or x.get("itemUrl") or x.get("permalink")
+        if not source_id or not title or not url: continue
+        price=x.get("price")
+        currency=str(x.get("currency","SEK")).upper()
+        try: price=float(price) if price is not None else None
+        except (ValueError,TypeError): price=None
+        if price is not None:
+            price=round(price*sek_rate(currency),2)
+        sold=x.get("sold") is True or str(x.get("status","")).casefold() in {"sold","sold_out","completed"}
+        out.append({"platform":platform,"source_id":str(source_id),"title":str(title),"price":price,"currency":"SEK","image":x.get("image") or x.get("imageUrl") or x.get("thumbnail"),"url":str(url),"brand":x.get("brand"),"size":x.get("size"),"condition":x.get("condition"),"color":x.get("color"),"material":x.get("material"),"status":"sold" if sold else "unknown"})
+    return out
+
+
+def search_platform(platform: str, filters: dict[str, Any], sort: str = "newest") -> list[dict[str, Any]]:
+    if platform == "Tradera": return tradera_search(filters,sort)
+    if platform in PLATFORM_KEYS: return json_feed_search(platform, filters)
+    return []
 
 
 def matches(item: dict[str,Any], f:dict[str,Any]) -> bool:
@@ -114,11 +219,11 @@ def matches(item: dict[str,Any], f:dict[str,Any]) -> bool:
 def record_item(search_id:int,item:dict[str,Any]):
     with db() as c:
         previous=c.execute("SELECT status FROM items WHERE platform=? AND source_id=?",(item["platform"],item["source_id"])).fetchone()
-        if previous and item["status"]=="active":
-            c.execute("UPDATE items SET status='sold',last_seen=? WHERE platform=? AND source_id=?",(now(),item["platform"],item["source_id"]))
+        if item.get("status")=="sold":
+            if previous: c.execute("UPDATE items SET status='sold',last_seen=? WHERE platform=? AND source_id=?",(now(),item["platform"],item["source_id"]))
             return
         c.execute("""INSERT INTO items(search_id,platform,source_id,title,price,currency,image,url,brand,size,condition,color,material,status,first_seen,last_seen,notified)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1) ON CONFLICT(platform,source_id) DO UPDATE SET title=excluded.title,price=excluded.price,image=excluded.image,url=excluded.url,status=excluded.status,last_seen=excluded.last_seen""",
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1) ON CONFLICT(search_id,platform,source_id) DO UPDATE SET title=excluded.title,price=excluded.price,image=excluded.image,url=excluded.url,status=excluded.status,last_seen=excluded.last_seen""",
         (search_id,item["platform"],item["source_id"],item["title"],item.get("price"),item.get("currency","SEK"),item.get("image"),item["url"],item.get("brand"),item.get("size"),item.get("condition"),item.get("color"),item.get("material"),item.get("status","unknown"),now(),now()))
 
 
@@ -127,10 +232,21 @@ async def refresh_search(search_id:int):
         row=c.execute("SELECT * FROM searches WHERE id=?",(search_id,)).fetchone()
     if not row:return
     filters=json.loads(row["filters"])
-    if "Tradera" in json.loads(row["platforms"]):
-        results=await asyncio.to_thread(tradera_search,filters)
-        for item in results:
-            if matches(item,filters): record_item(search_id,item)
+    for platform in json.loads(row["platforms"]):
+        try:
+            results=await asyncio.to_thread(search_platform,platform,filters,row["sort"])
+            for item in results:
+                local_filters=filters
+                if platform=="Tradera":
+                    local_filters=dict(filters)
+                    if filters.get("conditions"): local_filters["conditions"]=[]
+                    if filters.get("price_min") not in (None,""): local_filters["price_min"]=""
+                    if filters.get("price_max") not in (None,""): local_filters["price_max"]=""
+                if matches(item,local_filters): record_item(search_id,item)
+            with db() as c: c.execute("INSERT INTO connector_status VALUES(?,?,?,?) ON CONFLICT(platform) DO UPDATE SET state=excluded.state,message=excluded.message,checked_at=excluded.checked_at",(platform,"connected" if results else "no_results","Anslutningen svarade utan fel.",now()))
+        except RuntimeError as exc:
+            print("connector:",exc)
+            with db() as c: c.execute("INSERT INTO connector_status VALUES(?,?,?,?) ON CONFLICT(platform) DO UPDATE SET state=excluded.state,message=excluded.message,checked_at=excluded.checked_at",(platform,"error",str(exc)[:500],now()))
 
 
 async def scheduler():
@@ -210,7 +326,15 @@ async def refresh(sid:int):
 @app.get("/api/status")
 def status():
     configured=bool((get_secret("TRADERA_APP_ID") or os.getenv("TRADERA_APP_ID")) and (get_secret("TRADERA_APP_KEY") or os.getenv("TRADERA_APP_KEY")))
-    return {"tradera_configured":configured,"platforms":{p:("ready" if configured else "requires developer credentials") if p=="Tradera" else "connector not implemented / requires an accessible API or feed" for p in PLATFORMS}}
+    states={}
+    for p in PLATFORMS:
+        if p=="Tradera": states[p]="configured" if configured else "requires developer credentials"
+        elif p in PLATFORM_KEYS:
+            prefix=PLATFORM_KEYS[p]
+            states[p]="configured" if secret_or_env(f"{prefix}_FEED_URL") else "requires a JSON API/feed endpoint"
+        else: states[p]="no connector available"
+    with db() as c: errors={r["platform"]:r["message"] for r in c.execute("SELECT platform,message FROM connector_status WHERE state='error'")}
+    return {"tradera_configured":configured,"platforms":states,"errors":errors}
 
 
 @app.get("/api/settings")
@@ -239,8 +363,7 @@ def save_general(payload: dict[str, Any]):
 
 @app.put("/api/settings/keys")
 def save_api_keys(payload: dict[str, Any]):
-    # Only explicitly supported integrations are stored for use. Other fields remain future connector slots.
-    allowed = {"TRADERA_APP_ID", "TRADERA_APP_KEY", "VINTED_API_KEY", "PLICK_API_KEY", "SELLPY_API_KEY", "DEPOP_API_KEY", "GRAILED_API_KEY", "VESTIAIRE_API_KEY", "EKVINTA_API_KEY", "UNMARKET_API_KEY", "LOOPI_API_KEY", "NUCHA_API_KEY", "THRIFTPLUS_API_KEY"}
+    allowed = {"TRADERA_APP_ID", "TRADERA_APP_KEY"} | {f"{prefix}_{suffix}" for prefix in PLATFORM_KEYS.values() for suffix in ("API_KEY","FEED_URL")}
     cipher = fernet()
     with db() as c:
         for name in allowed:
@@ -255,7 +378,7 @@ def save_api_keys(payload: dict[str, Any]):
 
 @app.delete("/api/settings/keys/{name}")
 def delete_api_key(name: str):
-    allowed = {"TRADERA_APP_ID", "TRADERA_APP_KEY", "VINTED_API_KEY", "PLICK_API_KEY", "SELLPY_API_KEY", "DEPOP_API_KEY", "GRAILED_API_KEY", "VESTIAIRE_API_KEY", "EKVINTA_API_KEY", "UNMARKET_API_KEY", "LOOPI_API_KEY", "NUCHA_API_KEY", "THRIFTPLUS_API_KEY"}
+    allowed = {"TRADERA_APP_ID", "TRADERA_APP_KEY"} | {f"{prefix}_{suffix}" for prefix in PLATFORM_KEYS.values() for suffix in ("API_KEY","FEED_URL")}
     if name not in allowed:
         raise HTTPException(404, "Nyckeln hittades inte")
     with db() as c:

@@ -10,11 +10,13 @@ A Swedish, Docker-ready multi-market listing watcher. The app supports saved sea
 
 The ⚙ settings panel has General and API Keys sections. Theme and default refresh interval are saved in SQLite. API keys are encrypted with Fernet before being stored; set `APP_ENCRYPTION_KEY` in `.env` if you want to manage the encryption key yourself. Otherwise, the app generates and persists one in the Docker data volume. Tradera credentials saved in the panel override environment credentials; when absent, the app falls back to `TRADERA_APP_ID` and `TRADERA_APP_KEY`.
 
-Tradera uses its official REST API v4 search endpoints. Other sources are shown in the UI but do not yet have connectors in this first build. Do not treat them as live until an API/feed is configured and verified. Vinted has no documented public catalog API; its Pro API is restricted to allowlisted businesses and seller inventory workflows. This project does not bypass login, CAPTCHAs, or platform access controls.
+Tradera uses its official REST API v4 advanced search endpoint. For other sources, the app provides a real JSON API/feed adapter. Add the provider's search endpoint and optional API key in Settings; the endpoint must return real JSON listings, and the app never creates sample listings. URL templates support `{query}`, `{keywords}`, `{brands}`, `{category}`, `{size}`, `{condition}`, `{color}`, `{material}`, `{min_price}` and `{max_price}`. Responses may be a list or an object containing `items`, `results` or `listings`; each item needs `id`, `title` and `url`. Other common fields are normalized where available. Non-SEK prices are converted to SEK using Frankfurter's published reference rates, cached for one hour.
+
+The generic adapter does not grant platform access. For Vinted, Plick, Sellpy, Depop, Grailed, Vestiaire Collective, Ekvinta, Unmarket, Loopi, Nucha and Thrift+, you still need an authorized catalog-search API/feed endpoint from the platform or a provider. No private API credentials are bundled. The app does not bypass login, CAPTCHAs, or access controls.
 
 ## Current limitations
 
-- Tradera credentials are required for live results. Prices are displayed in SEK; non-SEK listing prices are not currency-converted in this first build.
+- Tradera developer credentials are required for live results. Some source APIs do not return listing fields needed for all filters; filters are applied at the source where supported and locally where listing data includes the field.
 - Source-specific Vinted taxonomies, per-platform unsupported-filter controls, special category editors, and additional marketplace connectors remain to be added.
 - The one-minute refresh interval is the default. A lower bound is enforced to avoid excessive polling.
 - Notification events are stored as simulated in-app records; no email, push, or messaging service is configured.
