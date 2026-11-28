@@ -468,8 +468,18 @@ def vinted_search(filters: dict[str,Any], sort: str = "newest") -> list[dict[str
     if query: params["search_text"]=" ".join(query)
     if filters.get("price_min") not in (None,""): params["price_from"]=filters["price_min"]
     if filters.get("price_max") not in (None,""): params["price_to"]=filters["price_max"]
-    data=vinted_api_get("/svc-catalogue/items",params)
-    rows=data.get("items",[])
+    rows=[]
+    seen_ids=set()
+    for page in range(1,6):
+        params["page"]=page
+        data=vinted_api_get("/svc-catalogue/items",params)
+        page_rows=data.get("items",[])
+        if not page_rows: break
+        for row in page_rows:
+            if isinstance(row,dict) and row.get("id") is not None and str(row["id"]) not in seen_ids:
+                rows.append(row)
+                seen_ids.add(str(row["id"]))
+        if len(page_rows)<int(params.get("per_page",96)): break
     out=[]
     for x in rows:
         if not isinstance(x,dict) or x.get("id") is None or not x.get("title"): continue
@@ -880,9 +890,15 @@ def sellpy_search(filters:dict[str,Any],sort:str="newest")->list[dict[str,Any]]:
     if filters.get("price_max") not in (None,""): numeric.append(f"pricing.amount <= {float(filters['price_max'])}")
     body["filters"]="isForSale:true"+(" AND "+" AND ".join(numeric) if numeric else "")
     index=SELLPY_INDEXES.get(sort,SELLPY_INDEXES["newest"])
-    data=sellpy_api_search(query,index,body)
+    hits=[]
+    for page in range(5):
+        body["page"]=page
+        data=sellpy_api_search(query,index,body)
+        batch=data.get("hits",[])
+        hits.extend(batch if isinstance(batch,list) else [])
+        if page+1>=int(data.get("nbPages",1)) or not batch: break
     out=[]
-    for hit in data.get("hits",[]):
+    for hit in hits:
         metadata=hit.get("metadata") or {}
         pricing=hit.get("pricing") or {}
         price=pricing.get("amount")
@@ -1220,6 +1236,27 @@ async def create_search(payload:dict[str,Any]):
         sid=cur.lastrowid
     await refresh_search(sid)
     return {"id":sid}
+
+
+@app.put("/api/searches/{sid}")
+async def edit_search(sid:int,payload:dict[str,Any]):
+    raw_name=payload.get("name","Ny bevakning")
+    name=str(raw_name).strip()[:80]
+    if not name: raise HTTPException(400,"Namn krävs")
+    markets=payload.get("markets",[])
+    market_to_platform={"vinted sverige":"Vinted","plick sverige":"Plick","sellpy sverige":"Sellpy","tradera sverige":"Tradera","depop":"Depop","depop uk":"Depop","depop us":"Depop","grailed":"Grailed","vestiaire collective eu":"Vestiaire Collective","ekvinta eu":"Ekvinta","unmarket eu":"Unmarket","loopi uk":"Loopi","nucha uk":"Nucha","thrift+ uk":"Thrift+"}
+    selected_platforms=list(dict.fromkeys(market_to_platform.get(str(m).casefold()) for m in markets if market_to_platform.get(str(m).casefold())))
+    if not selected_platforms: raise HTTPException(400,"Välj minst en marknad")
+    sort=payload.get("sort","newest")
+    if sort not in {"newest","cheapest","expensive"}: raise HTTPException(400,"Ogiltig sortering")
+    try: interval=max(15,min(86400,int(payload.get("interval_seconds",60))))
+    except (TypeError,ValueError): raise HTTPException(400,"Ogiltigt uppdateringsintervall")
+    with db() as c:
+        exists=c.execute("SELECT 1 FROM searches WHERE id=?",(sid,)).fetchone()
+        if not exists: raise HTTPException(404,"Bevakningen hittades inte")
+        c.execute("UPDATE searches SET name=?,filters=?,platforms=?,markets=?,sort=?,interval_seconds=?,last_poll=0 WHERE id=?",(name,json.dumps(payload.get("filters",{})),json.dumps(selected_platforms),json.dumps(markets),sort,interval,sid))
+    await refresh_search(sid)
+    return {"id":sid,"updated":True}
 
 @app.get("/api/searches/{sid}/items")
 def search_items(sid:int, sort:str|None=None):
