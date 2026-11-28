@@ -6,7 +6,7 @@ import time
 import threading
 import unicodedata
 from contextlib import asynccontextmanager, contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -220,7 +220,7 @@ def tradera_search(filters: dict[str, Any], sort: str = "newest") -> list[dict[s
     if not app_id or not app_key: return []
     query = " ".join(filters.get("keywords", []) + filters.get("brands", [])) or "kläder"
     order_by={"newest":"StartDateDescending","cheapest":"PriceAscending","expensive":"PriceDescending"}.get(sort,"StartDateDescending")
-    body={"searchWords":query,"mode":"Or","itemStatus":"Active","orderBy":order_by,"itemsPerPage":240,"pageNumber":1}
+    body={"searchWords":query,"mode":"Or","itemStatus":"Active","itemsPerPage":240,"pageNumber":1}
     category_ids=tradera_category_ids([str(x) for x in filters.get("categories",[]) if str(x).strip()]) if filters.get("categories") else []
     if len(category_ids)==1:
         body["categoryId"]=int(category_ids[0])
@@ -231,25 +231,38 @@ def tradera_search(filters: dict[str, Any], sort: str = "newest") -> list[dict[s
     elif conditions and all(any(word in x for word in ("bra","begagn","second hand","gott")) for x in conditions): body["itemCondition"]="OnlySecondHand"
     try:
         with httpx.Client(timeout=15) as client:
-            if not category_ids:
-                responses=[client.post("https://api.tradera.com/v4/search/advanced",json=body,headers={"X-App-Id":app_id,"X-App-Key":app_key})]
-            else:
-                responses=[]
-                for category_id in category_ids:
-                    search_body={**body,"categoryId":int(category_id)}
-                    responses.append(client.post("https://api.tradera.com/v4/search/advanced",json=search_body,headers={"X-App-Id":app_id,"X-App-Key":app_key}))
             rows=[]
-            for res in responses:
-                res.raise_for_status()
-                data=res.json()
-                rows.extend(data if isinstance(data,list) else data.get("items",data.get("results",[])))
+            for listing_type in ("BuyItNow","Auction"):
+                type_body={**body,"itemType":listing_type,"orderBy":"EndDateAscending" if listing_type=="Auction" else order_by}
+                search_categories=category_ids or [None]
+                for category_id in search_categories:
+                    search_body={**type_body}
+                    if category_id is not None: search_body["categoryId"]=int(category_id)
+                    res=client.post("https://api.tradera.com/v4/search/advanced",json=search_body,headers={"X-App-Id":app_id,"X-App-Key":app_key})
+                    res.raise_for_status()
+                    data=res.json()
+                    rows.extend(data if isinstance(data,list) else data.get("items",data.get("results",[])))
     except (httpx.HTTPError, ValueError) as exc: raise RuntimeError(f"Tradera API-fel: {exc}") from exc
     # v4 returns { items: SearchItem[], errors: [...] }; the item field names
     # are id, shortDescription, buyItNowPrice, maxBid, thumbnailLink,
     # endDate, isEnded and itemUrl.
     out=[]
     seen=set()
+    current_time=datetime.now(timezone.utc)
     for x in rows:
+        item_type=x.get("itemType")
+        is_fixed_price=item_type in (3,4,"3","4","PureBuyItNow","ShopItem")
+        if not is_fixed_price:
+            if item_type not in (1,"1","Auction") or x.get("isEnded") is True:
+                continue
+            try:
+                end_date=datetime.fromisoformat(str(x.get("endDate") or "").replace("Z","+00:00"))
+                if end_date.tzinfo is None: end_date=end_date.replace(tzinfo=timezone.utc)
+            except ValueError:
+                continue
+            remaining=end_date-current_time
+            if remaining<=timedelta(0) or remaining>=timedelta(days=1):
+                continue
         title=str(x.get("shortDescription") or x.get("title") or x.get("name") or "")
         price=x.get("buyItNowPrice") if x.get("buyItNowPrice") is not None else x.get("maxBid",x.get("price"))
         item_id=x.get("id") or x.get("itemId")
