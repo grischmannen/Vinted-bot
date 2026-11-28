@@ -28,6 +28,11 @@ VINTED_SESSION = None
 VINTED_SESSION_LOCK = threading.Lock()
 VINTED_FACET_CACHE: dict[tuple[str,str],tuple[float,list[dict[str,Any]]]] = {}
 VINTED_CATALOG_CACHE: tuple[float,list[dict[str,Any]]] | None = None
+PLICK_OPTION_CACHE: tuple[float,dict[str,list[dict[str,str]]]] | None = None
+PLICK_SIZE_OPTION_CACHE: dict[tuple[str,...],tuple[float,list[dict[str,str]]]] = {}
+SELLPY_FACET_CACHE: dict[str,tuple[float,dict[str,list[str]]]] = {}
+SELLPY_DEFAULTS = {"application_id":"M6WNFR0LVI","search_key":"313e09c3b00b6e2da5dbe382cd1c8f4b"}
+SELLPY_INDEXES = {"newest":"prod_marketItem_se_saleStartedAt_desc","cheapest":"prod_marketItem_se_price_asc","expensive":"prod_marketItem_se_price_desc_virtual"}
 GENERAL_DEFAULTS = {"theme": "dark", "default_interval_seconds": 60}
 
 
@@ -334,6 +339,250 @@ def vinted_search(filters: dict[str,Any], sort: str = "newest") -> list[dict[str
     return out
 
 
+def plick_filter_options(selected_categories:list[str]|None=None) -> dict[str,list[dict[str,str]]]:
+    """Read Plick's current public search form so category and size IDs stay current."""
+    global PLICK_OPTION_CACHE
+    if not PLICK_OPTION_CACHE or time.monotonic()-PLICK_OPTION_CACHE[0]>=86400:
+        try:
+            from bs4 import BeautifulSoup
+            response=httpx.get("https://plick.se/produkter",timeout=20,follow_redirects=True,headers={"Accept":"text/html","User-Agent":"Mozilla/5.0"})
+            response.raise_for_status()
+            soup=BeautifulSoup(response.text,"html.parser")
+        except Exception as exc:
+            raise RuntimeError(f"Plicks sökfilter kunde inte laddas: {exc}") from exc
+        result={"categories":[],"sizes":[],"genders":[]}
+        for name,key in (("category_id[]","categories"),("size_ids[]","sizes"),("sex[]","genders")):
+            for control in soup.select(f'input[name="{name}"][value]'):
+                label=control.find_parent("label")
+                title=label.get_text(" ",strip=True) if label else ""
+                if title and control.get("value"):
+                    result[key].append({"id":str(control["value"]),"title":title,"label":title})
+        PLICK_OPTION_CACHE=(time.monotonic(),result)
+    result={key:list(values) for key,values in PLICK_OPTION_CACHE[1].items()}
+    selected_categories=selected_categories or []
+    def norm(value): return "".join(ch for ch in unicodedata.normalize("NFKD",str(value)).casefold() if ch.isalnum())
+    category_ids=[]
+    for value in selected_categories:
+        plain=norm(str(value).split(">")[-1])
+        category_ids.extend(opt["id"] for opt in result["categories"] if plain and (norm(opt["title"])==plain or plain in norm(opt["title"]) or norm(opt["title"]) in plain))
+    category_ids=tuple(dict.fromkeys(category_ids))
+    if not category_ids:
+        return result
+    cached=PLICK_SIZE_OPTION_CACHE.get(category_ids)
+    if cached and time.monotonic()-cached[0]<86400:
+        result["sizes"]=cached[1]
+        return result
+    try:
+        from bs4 import BeautifulSoup
+        params=[("category_id[]",value) for value in category_ids]
+        response=httpx.get("https://plick.se/produkter",params=params,timeout=20,follow_redirects=True,headers={"Accept":"text/html","User-Agent":"Mozilla/5.0"})
+        response.raise_for_status()
+        soup=BeautifulSoup(response.text,"html.parser")
+        sizes=[]
+        for control in soup.select('input[name="size_ids[]"][value]'):
+            label=control.find_parent("label")
+            title=label.get_text(" ",strip=True) if label else ""
+            if title: sizes.append({"id":str(control["value"]),"title":title,"label":title})
+        PLICK_SIZE_OPTION_CACHE[category_ids]=(time.monotonic(),sizes)
+        result["sizes"]=sizes
+        return result
+    except Exception as exc:
+        raise RuntimeError(f"Plicks storleksfilter kunde inte laddas: {exc}") from exc
+
+
+def plick_search(filters:dict[str,Any],sort:str="newest") -> list[dict[str,Any]]:
+    try:
+        from bs4 import BeautifulSoup
+        from urllib.parse import urljoin
+        from html import unescape
+        import re
+        options=plick_filter_options()
+        def norm(value): return "".join(ch for ch in unicodedata.normalize("NFKD",str(value)).casefold() if ch.isalnum())
+        params:list[tuple[str,str]]=[]
+        keywords=[str(x).strip() for x in filters.get("keywords",[]) if str(x).strip()]
+        brands=[str(x).strip() for x in filters.get("brands",[]) if str(x).strip()]
+        terms=keywords or brands or [""]
+        applied=[]
+        for key,source_key in (("categories","categories"),("sizes","sizes")):
+            values=[str(x).strip() for x in filters.get(key,[]) if str(x).strip()]
+            mapped=[]
+            mapped_count=0
+            for value in values:
+                plain=norm(value.split(">")[-1])
+                matches=[opt for opt in options[source_key] if norm(opt["title"])==plain or (key=="categories" and plain and (plain in norm(opt["title"]) or norm(opt["title"]) in plain))]
+                if key=="sizes" and plain.startswith("eu"):
+                    size_num=plain[2:]
+                    matches=[opt for opt in options[source_key] if norm(opt["title"])==size_num]
+                if matches: mapped_count+=1
+                mapped.extend(opt["id"] for opt in matches)
+            mapped=list(dict.fromkeys(mapped))
+            if mapped:
+                pname="category_id[]" if key=="categories" else "size_ids[]"
+                params.extend((pname,value) for value in mapped)
+                if mapped_count==len(values) and key=="categories": applied.append(key)
+        genders=[str(x).strip() for x in filters.get("genders",[])]
+        gender_ids={"dam":"F","kvinna":"F","herr":"M","man":"M","unisex":"U"}
+        options_by_gender={norm(opt["title"]):opt["id"] for opt in options["genders"]}
+        mapped_gender=list(dict.fromkeys(options_by_gender[norm(value)] for value in genders if norm(value) in options_by_gender and norm(value) in gender_ids))
+        params.extend(("sex[]",x) for x in mapped_gender)
+        if genders and len(mapped_gender)==len(genders): applied.append("genders")
+        out=[]
+        seen_ids=set()
+        with httpx.Client(timeout=20,follow_redirects=True,headers={"Accept":"text/html","User-Agent":"Mozilla/5.0"}) as client:
+            # Page 1 is fetched for each comma-separated term first, preserving OR behavior.
+            for page in range(1,5):
+                for term in terms:
+                    term_params=[*params]
+                    if term: term_params.append(("query",term))
+                    response=client.get("https://plick.se/produkter",params=[*term_params,("page",str(page))])
+                    response.raise_for_status()
+                    soup=BeautifulSoup(response.text,"html.parser")
+                    cards=soup.select("#listing_grid .listing-card-component")
+                    for card in cards:
+                        link=card.select_one(".listing-card-component__media a[href]")
+                        if not link: continue
+                        href=str(link.get("href") or "")
+                        source_id=href.rsplit("-",1)[-1]
+                        if not source_id or source_id in seen_ids: continue
+                        seen_ids.add(source_id)
+                        image_tag=card.select_one("img.listing-card-component__card-image")
+                        details=card.select_one(".listing-card-component__details")
+                        title_node=card.select_one(".listing-card-component__title")
+                        price_node=card.select_one(".listing-card-component__price")
+                        detail=details.get_text(" ",strip=True) if details else ""
+                        brand=title_node.get_text(" ",strip=True) if title_node else None
+                        title=unescape((image_tag.get("alt") if image_tag else "") or "") or " ".join(x for x in (brand,detail) if x)
+                        if not title: continue
+                        pieces=[x.strip() for x in detail.split("·")]
+                        price_text=price_node.get_text(" ",strip=True) if price_node else ""
+                        match=re.search(r"[0-9][0-9\s\u00a0]*(?:[,.][0-9]{1,2})?",price_text)
+                        price=float(match.group(0).replace(" ","").replace("\u00a0","").replace(",",".")) if match else None
+                        out.append({"platform":"Plick","source_id":source_id,"title":title,"price":price,"currency":"SEK","image":image_tag.get("src") if image_tag else None,"url":urljoin("https://plick.se",href),"brand":brand,"size":pieces[0] if pieces else None,"condition":pieces[1] if len(pieces)>1 else None,"color":None,"material":None,"category":href.strip("/").split("/")[0],"status":"unknown","_filters_applied":applied})
+                    if len(out)>=96: break
+                if len(out)>=96: break
+        return out
+    except RuntimeError:
+        raise
+    except Exception as exc:
+        raise RuntimeError(f"Plicks sökning misslyckades: {exc}") from exc
+
+
+def sellpy_default(name:str)->str:
+    return secret_or_env(name) or (SELLPY_DEFAULTS["application_id"] if name=="SELLPY_ALGOLIA_APP_ID" else SELLPY_DEFAULTS["search_key"])
+
+
+def sellpy_api_search(query:str,index:str,body:dict[str,Any])->dict[str,Any]:
+    app_id=sellpy_default("SELLPY_ALGOLIA_APP_ID")
+    key=sellpy_default("SELLPY_ALGOLIA_SEARCH_KEY")
+    try:
+        response=httpx.post(f"https://{app_id}-dsn.algolia.net/1/indexes/{index}/query",headers={"X-Algolia-Application-Id":app_id,"X-Algolia-API-Key":key,"Content-Type":"application/json"},json=body,timeout=20)
+        response.raise_for_status()
+        data=response.json()
+        if not isinstance(data,dict): raise RuntimeError("Sellpys sök-API returnerade ett oväntat svar.")
+        return data
+    except RuntimeError: raise
+    except (httpx.HTTPError,ValueError) as exc:
+        raise RuntimeError(f"Sellpys katalogsökning misslyckades: {exc}") from exc
+
+
+def sellpy_facet_options(query:str="")->dict[str,list[str]]:
+    cache_key=query.casefold()
+    cached=SELLPY_FACET_CACHE.get(cache_key)
+    if cached and time.monotonic()-cached[0]<3600:
+        return cached[1]
+    body={"query":query,"hitsPerPage":0,"facets":["metadata.size","metadata.brand","metadata.condition","metadata.color","metadata.material","metadata.demography","categories.lvl3"],"maxValuesPerFacet":1000}
+    data=sellpy_api_search(query,SELLPY_INDEXES["newest"],body)
+    result={key:list(values) for key,values in data.get("facets",{}).items() if isinstance(values,dict)}
+    SELLPY_FACET_CACHE[cache_key]=(time.monotonic(),result)
+    return result
+
+
+def sellpy_size_label(value:str)->str:
+    code=str(value)
+    for prefix in ("PANTS-INCH-","WMN-EU-","MEN-EU-","KID-EU-","SHOES-EU-","WMN-INT-","MEN-INT-","KID-INT-"):
+        if code.startswith(prefix):
+            num=code[len(prefix):]
+            return f"W{num}" if prefix=="PANTS-INCH-" else f"EU {num}" if prefix.endswith("EU-") else num
+    return code
+
+
+def sellpy_search(filters:dict[str,Any],sort:str="newest")->list[dict[str,Any]]:
+    keywords=[str(x).strip() for x in filters.get("keywords",[]) if str(x).strip()]
+    query=" ".join(keywords)
+    body:dict[str,Any]={"query":query,"page":0,"hitsPerPage":96,"attributesToRetrieve":["objectID","metadata","pricing","price_SE","images","isForSale","saleStartedAt","categories","sizes","url","title"],"maxValuesPerFacet":1000}
+    facets=sellpy_facet_options(query)
+    facet_filters=[]
+    applied=[]
+    exact_fields=(("brands","metadata.brand"),("conditions","metadata.condition"),("colors","metadata.color"),("materials","metadata.material"),("genders","metadata.demography"))
+    def norm(value): return "".join(ch for ch in unicodedata.normalize("NFKD",str(value)).casefold() if ch.isalnum())
+    for group,field in exact_fields:
+        values=[str(x).strip() for x in filters.get(group,[]) if str(x).strip()]
+        allowed=facets.get(field,[])
+        mapped=[]
+        matched_count=0
+        for value in values:
+            found=next((option for option in allowed if norm(option)==norm(value)),None)
+            if found:
+                mapped.append(found)
+                matched_count+=1
+        if mapped:
+            facet_filters.append([f"{field}:{value}" for value in dict.fromkeys(mapped)])
+            if matched_count==len(values): applied.append(group)
+    unmapped_brands=[str(value).strip() for value in filters.get("brands",[]) if str(value).strip() and not any(norm(option)==norm(value) for option in facets.get("metadata.brand",[]))]
+    query_terms=keywords+unmapped_brands
+    if query_terms:
+        body["query"]=" ".join(query_terms)
+        if len(query_terms)>1: body["optionalWords"]=query_terms
+    sizes=[str(x).strip() for x in filters.get("sizes",[]) if str(x).strip()]
+    available=facets.get("metadata.size",[])
+    mapped_sizes=[]
+    for size in sizes:
+        wanted=norm(size.removeprefix("W"))
+        matched=[code for code in available if norm(sellpy_size_label(code))==norm(size) or (size.casefold().startswith("w") and code.startswith("PANTS-INCH-") and norm(sellpy_size_label(code))==wanted) or (size.casefold().startswith("eu") and sellpy_size_label(code).casefold()==size.casefold())]
+        mapped_sizes.extend(matched)
+    if mapped_sizes:
+        facet_filters.append([f"metadata.size:{value}" for value in dict.fromkeys(mapped_sizes)])
+        if all(any(norm(sellpy_size_label(code))==norm(size) or (size.casefold().startswith("w") and code.startswith("PANTS-INCH-") and norm(sellpy_size_label(code))==norm(size.removeprefix("W"))) or (size.casefold().startswith("eu") and sellpy_size_label(code).casefold()==size.casefold()) for code in mapped_sizes) for size in sizes): applied.append("sizes")
+    categories=[str(x).strip() for x in filters.get("categories",[]) if str(x).strip()]
+    mapped_categories=[]
+    for category in categories:
+        plain=category.split(">")[-1].strip()
+        mapped_categories.extend(value for value in facets.get("categories.lvl3",[]) if norm(plain) in norm(value.split(">")[-1]))
+    if mapped_categories:
+        facet_filters.append([f"categories.lvl3:{value}" for value in dict.fromkeys(mapped_categories)])
+        if all(any(norm(category.split(">")[-1].strip()) in norm(value.split(">")[-1]) for value in mapped_categories) for category in categories): applied.append("categories")
+    if facet_filters: body["facetFilters"]=facet_filters
+    numeric=[]
+    if filters.get("price_min") not in (None,""): numeric.append(f"pricing.amount >= {float(filters['price_min'])}")
+    if filters.get("price_max") not in (None,""): numeric.append(f"pricing.amount <= {float(filters['price_max'])}")
+    body["filters"]="isForSale:true"+(" AND "+" AND ".join(numeric) if numeric else "")
+    index=SELLPY_INDEXES.get(sort,SELLPY_INDEXES["newest"])
+    data=sellpy_api_search(query,index,body)
+    out=[]
+    for hit in data.get("hits",[]):
+        metadata=hit.get("metadata") or {}
+        pricing=hit.get("pricing") or {}
+        price=pricing.get("amount")
+        if price is None and hit.get("price_SE"):
+            price=(hit["price_SE"].get("amount") or 0)/100
+        images=hit.get("images") or []
+        sizes_value=metadata.get("size") or (hit.get("sizes") or [None])[0]
+        categories_value=hit.get("categories") or {}
+        category_values=categories_value.get("lvl3") or []
+        category=category_values[0] if category_values else ""
+        if hit.get("isForSale") is False: continue
+        object_id=str(hit.get("objectID") or "")
+        if not object_id: continue
+        brand=metadata.get("brand")
+        kind=metadata.get("type")
+        model=metadata.get("model")
+        title=str(hit.get("title") or " ".join(str(x) for x in (brand,model,kind,sellpy_size_label(sizes_value) if sizes_value else None) if x))
+        color=metadata.get("color") or []
+        material=metadata.get("material") or metadata.get("fabric")
+        out.append({"platform":"Sellpy","source_id":object_id,"title":title,"price":float(price) if price is not None else None,"currency":"SEK","image":images[0] if images else None,"url":f"https://www.sellpy.se/item/{object_id}","brand":brand,"size":sellpy_size_label(sizes_value) if sizes_value else None,"condition":metadata.get("condition"),"color":", ".join(color) if isinstance(color,list) else color,"material":", ".join(material) if isinstance(material,list) else material,"category":category,"gender":metadata.get("demography"),"status":"unknown","_filters_applied":applied})
+    return out
+
+
 def json_feed_search(platform: str, filters: dict[str, Any]) -> list[dict[str, Any]]:
     """Fetch a user-configured JSON search endpoint; never fabricate listings.
 
@@ -390,19 +639,30 @@ def search_platform(platform: str, filters: dict[str, Any], sort: str = "newest"
     if platform=="Vinted":
         if secret_or_env("VINTED_FEED_URL"): return json_feed_search(platform,filters)
         return vinted_search(filters,sort)
+    if platform=="Plick":
+        if secret_or_env("PLICK_FEED_URL"): return json_feed_search(platform,filters)
+        return plick_search(filters,sort)
+    if platform=="Sellpy":
+        if secret_or_env("SELLPY_FEED_URL"): return json_feed_search(platform,filters)
+        return sellpy_search(filters,sort)
     if platform in PLATFORM_KEYS: return json_feed_search(platform, filters)
     return []
 
 
 def matches(item: dict[str,Any], f:dict[str,Any]) -> bool:
     def norm(v): return str(v or "").casefold()
-    text=" ".join([norm(item.get(k)) for k in ("title","brand","size","condition","color","material")])
-    for k in ("keywords","brands","sizes","categories","conditions","colors","materials"):
+    text=" ".join([norm(item.get(k)) for k in ("title","brand","size","condition","color","material","category","gender")])
+    for k in ("keywords","brands","sizes","categories","conditions","colors","materials","genders","special_categories"):
         vals=f.get(k,[])
         if not vals: continue
         if k in item.get("_filters_applied",[]): continue
         # multi-values are OR. Each filter group combines with AND.
-        if not any(norm(v) in text for v in vals):
+        if k=="sizes":
+            listed=norm(item.get("size"))
+            matched=any(norm(v) in listed or (norm(v).startswith("eu") and listed==norm(v)[2:]) for v in vals)
+        else:
+            matched=any(norm(v) in text for v in vals)
+        if not matched:
             # For filters unavailable from a source, query fallback can match title text.
             modes=f.get("fallback",{}).get(k,{})
             if not modes.get(item.get("platform"),False): return False
@@ -478,7 +738,7 @@ def home(request:Request):
         s["filters"]=json.loads(s["filters"])
         with db() as c: item=c.execute("SELECT * FROM items WHERE search_id=? AND status!='sold' ORDER BY first_seen DESC LIMIT 1",(s["id"],)).fetchone()
         s["preview"]=dict(item) if item else None
-    return templates.TemplateResponse(request,"index.html",{"searches":searches,"platforms":PLATFORMS,"tradera_ready":bool(os.getenv("TRADERA_APP_ID") and os.getenv("TRADERA_APP_KEY"))})
+    return templates.TemplateResponse(request,"index.html",{"searches":searches,"platforms":PLATFORMS,"sellpy_defaults":{"application_id":sellpy_default("SELLPY_ALGOLIA_APP_ID"),"search_key":sellpy_default("SELLPY_ALGOLIA_SEARCH_KEY")},"tradera_ready":bool(os.getenv("TRADERA_APP_ID") and os.getenv("TRADERA_APP_KEY"))})
 
 @app.get("/api/searches")
 def list_searches():
@@ -492,8 +752,15 @@ async def create_search(payload:dict[str,Any]):
         row=c.execute("SELECT value FROM settings WHERE key='general'").fetchone()
     defaults=GENERAL_DEFAULTS | (json.loads(row[0]) if row else {})
     interval=max(15,min(86400,int(payload.get("interval_seconds",defaults["default_interval_seconds"]))))
+    markets=payload.get("markets",["Vinted Sverige"])
+    market_to_platform={"vinted sverige":"Vinted","plick sverige":"Plick","sellpy sverige":"Sellpy","tradera sverige":"Tradera","depop uk":"Depop","depop us":"Depop","grailed":"Grailed","vestiaire collective eu":"Vestiaire Collective","ekvinta eu":"Ekvinta","unmarket eu":"Unmarket","loopi uk":"Loopi","nucha uk":"Nucha","thrift+ uk":"Thrift+"}
+    selected_platforms=list(dict.fromkeys(market_to_platform.get(str(m).casefold()) for m in markets if market_to_platform.get(str(m).casefold())))
+    if not selected_platforms and "markets" in payload:
+        raise HTTPException(400,"Välj minst en marknad")
+    if not selected_platforms:
+        selected_platforms=payload.get("platforms",["Vinted"])
     with db() as c:
-        cur=c.execute("INSERT INTO searches(name,filters,platforms,markets,sort,interval_seconds,created_at) VALUES(?,?,?,?,?,?,?)",(name,json.dumps(payload.get("filters",{})),json.dumps(payload.get("platforms",["Vinted"])),json.dumps(payload.get("markets",["Vinted Sverige"])),payload.get("sort","newest"),interval,now()))
+        cur=c.execute("INSERT INTO searches(name,filters,platforms,markets,sort,interval_seconds,created_at) VALUES(?,?,?,?,?,?,?)",(name,json.dumps(payload.get("filters",{})),json.dumps(selected_platforms),json.dumps(markets),payload.get("sort","newest"),interval,now()))
         sid=cur.lastrowid
     await refresh_search(sid)
     return {"id":sid}
@@ -529,6 +796,67 @@ def vinted_filter_options_api(query:str="",categories:str=""):
     except RuntimeError as exc:
         raise HTTPException(502,str(exc)) from exc
 
+
+@app.get("/api/market-filter-options")
+def market_filter_options_api(markets:str="",query:str="",categories:str=""):
+    selected={x.strip().casefold() for x in markets.split("||") if x.strip()}
+    platforms={"vinted sverige":"Vinted","plick sverige":"Plick","sellpy sverige":"Sellpy"}
+    wanted={platforms[x] for x in selected if x in platforms}
+    selected_categories=[x.strip() for x in categories.split("||") if x.strip()]
+    result={"categories":[],"options":{"size":[],"status":[],"color":[],"material":[],"gender":[]}}
+    def add(group,items):
+        seen={str(x.get("label") or x.get("title") or "").casefold() for x in result[group]}
+        for item in items:
+            label=str(item.get("label") or item.get("title") or "")
+            if label and label.casefold() not in seen:
+                result[group].append({"id":str(item.get("id",label)),"title":str(item.get("title",label)),"label":label})
+                seen.add(label.casefold())
+    try:
+        if "Vinted" in wanted:
+            v=vinted_filter_payload(query[:160],selected_categories)
+            add("categories",v.get("categories",[]))
+            for code,target in (("size","size"),("status","status"),("color","color"),("material","material")):
+                add_option= v.get("options",{}).get(code,[])
+                seen={x["label"].casefold() for x in result["options"][target]}
+                for item in add_option:
+                    label=str(item.get("label") or item.get("title") or "")
+                    if label and label.casefold() not in seen:
+                        result["options"][target].append({"id":item.get("id",label),"title":item.get("title",label),"label":label})
+                        seen.add(label.casefold())
+        if "Plick" in wanted:
+            p=plick_filter_options(selected_categories)
+            add("categories",p.get("categories",[]))
+            for p_group,target in (("sizes","size"),("genders","gender")):
+                seen={x["label"].casefold() for x in result["options"][target]}
+                for item in p.get(p_group,[]):
+                    label=item["label"]
+                    if label.casefold() not in seen:
+                        result["options"][target].append(item); seen.add(label.casefold())
+        if "Sellpy" in wanted:
+            facets=sellpy_facet_options(query[:160])
+            add("categories",[{"id":x,"title":x.split(">")[-1].strip(),"label":x} for x in facets.get("categories.lvl3",[])])
+            def decode_size(value):
+                label=sellpy_size_label(value)
+                if value.startswith(("WMN-EU-","MEN-EU-","KID-EU-","SHOES-EU-")): return label
+                return label
+            seen={x["label"].casefold() for x in result["options"]["size"]}
+            for value in facets.get("metadata.size",[]):
+                label=decode_size(value)
+                if label and label.casefold() not in seen:
+                    result["options"]["size"].append({"id":value,"title":label,"label":label}); seen.add(label.casefold())
+            for code,target in (("metadata.condition","status"),("metadata.color","color"),("metadata.material","material")):
+                seen={x["label"].casefold() for x in result["options"][target]}
+                for value in facets.get(code,[]):
+                    if value.casefold() not in seen:
+                        result["options"][target].append({"id":value,"title":value,"label":value}); seen.add(value.casefold())
+            seen={x["label"].casefold() for x in result["options"]["gender"]}
+            for value in facets.get("metadata.demography",[]):
+                if value.casefold() not in seen:
+                    result["options"]["gender"].append({"id":value,"title":value,"label":value}); seen.add(value.casefold())
+        return result
+    except RuntimeError as exc:
+        raise HTTPException(502,str(exc)) from exc
+
 @app.get("/api/status")
 def status():
     configured=bool((get_secret("TRADERA_APP_ID") or os.getenv("TRADERA_APP_ID")) and (get_secret("TRADERA_APP_KEY") or os.getenv("TRADERA_APP_KEY")))
@@ -536,6 +864,8 @@ def status():
     for p in PLATFORMS:
         if p=="Tradera": states[p]="configured" if configured else "requires developer credentials"
         elif p=="Vinted": states[p]="ready (Vinted Sverige)" if not secret_or_env("VINTED_FEED_URL") else "configured (custom feed)"
+        elif p=="Plick": states[p]="ready (Plick Sverige)" if not secret_or_env("PLICK_FEED_URL") else "configured (custom feed)"
+        elif p=="Sellpy": states[p]="ready (Sellpy Sverige)" if not secret_or_env("SELLPY_FEED_URL") else "configured (custom feed)"
         elif p in PLATFORM_KEYS:
             prefix=PLATFORM_KEYS[p]
             states[p]="configured (custom feed)" if secret_or_env(f"{prefix}_FEED_URL") else "requires a JSON API/feed endpoint"
@@ -570,7 +900,7 @@ def save_general(payload: dict[str, Any]):
 
 @app.put("/api/settings/keys")
 def save_api_keys(payload: dict[str, Any]):
-    allowed = {"TRADERA_APP_ID", "TRADERA_APP_KEY"} | {f"{prefix}_{suffix}" for prefix in PLATFORM_KEYS.values() for suffix in ("API_KEY","FEED_URL")}
+    allowed = {"TRADERA_APP_ID", "TRADERA_APP_KEY", "SELLPY_ALGOLIA_APP_ID", "SELLPY_ALGOLIA_SEARCH_KEY"} | {f"{prefix}_{suffix}" for prefix in PLATFORM_KEYS.values() for suffix in ("API_KEY","FEED_URL")}
     cipher = fernet()
     with db() as c:
         for name in allowed:
@@ -585,7 +915,7 @@ def save_api_keys(payload: dict[str, Any]):
 
 @app.delete("/api/settings/keys/{name}")
 def delete_api_key(name: str):
-    allowed = {"TRADERA_APP_ID", "TRADERA_APP_KEY"} | {f"{prefix}_{suffix}" for prefix in PLATFORM_KEYS.values() for suffix in ("API_KEY","FEED_URL")}
+    allowed = {"TRADERA_APP_ID", "TRADERA_APP_KEY", "SELLPY_ALGOLIA_APP_ID", "SELLPY_ALGOLIA_SEARCH_KEY"} | {f"{prefix}_{suffix}" for prefix in PLATFORM_KEYS.values() for suffix in ("API_KEY","FEED_URL")}
     if name not in allowed:
         raise HTTPException(404, "Nyckeln hittades inte")
     with db() as c:
