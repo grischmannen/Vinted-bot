@@ -3,6 +3,8 @@ import json
 import os
 import sqlite3
 import time
+import threading
+import unicodedata
 from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -22,6 +24,10 @@ PLATFORMS = ["Vinted", "Plick", "Sellpy", "Depop", "Grailed", "Vestiaire Collect
 PLATFORM_KEYS = {"Vinted":"VINTED", "Plick":"PLICK", "Sellpy":"SELLPY", "Depop":"DEPOP", "Grailed":"GRAILED", "Vestiaire Collective":"VESTIAIRE", "Ekvinta":"EKVINTA", "Unmarket":"UNMARKET", "Loopi":"LOOPI", "Nucha":"NUCHA", "Thrift+":"THRIFTPLUS"}
 DB_LOCK = asyncio.Lock()
 FX_CACHE: dict[str,tuple[float,float]] = {}
+VINTED_SESSION = None
+VINTED_SESSION_LOCK = threading.Lock()
+VINTED_FACET_CACHE: dict[tuple[str,str],tuple[float,list[dict[str,Any]]]] = {}
+VINTED_CATALOG_CACHE: tuple[float,list[dict[str,Any]]] | None = None
 GENERAL_DEFAULTS = {"theme": "dark", "default_interval_seconds": 60}
 
 
@@ -141,6 +147,193 @@ def sek_rate(currency: str) -> float:
         raise RuntimeError(f"Valutakurs {currency}->SEK kunde inte hämtas; annonspriset visas inte felaktigt som kronor.") from exc
 
 
+def vinted_session():
+    global VINTED_SESSION
+    if VINTED_SESSION is None:
+        with VINTED_SESSION_LOCK:
+            if VINTED_SESSION is None:
+                try:
+                    import logging
+                    from vinted import Vinted
+                    # The wrapper currently bootstraps Vinted's Swedish web session;
+                    # its old search method is no longer used (it calls a retired URL).
+                    VINTED_SESSION=Vinted(domain="se",language="sv-SE")
+                    VINTED_SESSION.set_log_level(logging.WARNING)
+                    logging.getLogger().setLevel(logging.WARNING)
+                except Exception as exc:
+                    raise RuntimeError(f"Vinted Sverige kunde inte starta en session: {exc}") from exc
+    return VINTED_SESSION
+
+
+def vinted_headers_and_cookies(client) -> tuple[dict[str,str],dict[str,str]]:
+    cookies=client.cookies.get_dict()
+    token=cookies.get("access_token_web")
+    anon=cookies.get("anon_id")
+    if not token or not anon:
+        raise RuntimeError("Vinted Sverige-sessionen saknar nödvändiga publika sessionvärden.")
+    headers={k:v for k,v in client.headers.items() if k.lower()!="host"}
+    headers.update({"Accept":"application/json, text/plain, */*","Authorization":f"Bearer {token}","x-anon-id":anon,"Locale":"sv-SE","Origin":"https://www.vinted.se","Referer":"https://www.vinted.se/"})
+    return headers,cookies
+
+
+def vinted_api_get(path: str, params: dict[str,Any]) -> dict[str,Any]:
+    client=vinted_session()
+    headers,cookies=vinted_headers_and_cookies(client)
+    try:
+        response=httpx.get(f"https://api.vinted.se{path}",headers=headers,cookies=cookies,params=params,timeout=20)
+        if response.status_code==401:
+            client.update_cookies()
+            headers,cookies=vinted_headers_and_cookies(client)
+            response=httpx.get(f"https://api.vinted.se{path}",headers=headers,cookies=cookies,params=params,timeout=20)
+        response.raise_for_status()
+        data=response.json()
+        if not isinstance(data,dict): raise RuntimeError("Vinted API returnerade ett oväntat svar.")
+        return data
+    except RuntimeError:
+        raise
+    except (httpx.HTTPError,ValueError) as exc:
+        code=getattr(getattr(exc,"response",None),"status_code",None)
+        raise RuntimeError(f"Vinted Sverige API-fel{f' ({code})' if code else ''}. Kontrollera anslutningen eller försök senare.") from exc
+
+
+def vinted_catalogs() -> list[dict[str,Any]]:
+    global VINTED_CATALOG_CACHE
+    if VINTED_CATALOG_CACHE and time.monotonic()-VINTED_CATALOG_CACHE[0]<86400:
+        return VINTED_CATALOG_CACHE[1]
+    data=vinted_api_get("/svc-navigation/navigation_catalogs",{"virtual_categories":"false"})
+    flattened=[]
+    def walk_catalogs(catalogs,path=()):
+        for catalog in catalogs or []:
+            if not isinstance(catalog,dict) or catalog.get("id") is None or not catalog.get("title"): continue
+            titles=path+(str(catalog["title"]),)
+            flattened.append({"id":str(catalog["id"]),"title":str(catalog["title"]),"label":" > ".join(titles)})
+            walk_catalogs(catalog.get("catalogs"),titles)
+    walk_catalogs(data.get("catalogs",[]))
+    VINTED_CATALOG_CACHE=(time.monotonic(),flattened)
+    return flattened
+
+
+def vinted_facet_options(code: str, search_text: str, context:dict[str,Any]|None=None, searchable:bool=False) -> list[dict[str,Any]]:
+    context=context or {}
+    key=(code,search_text.casefold()+"|"+json.dumps(context,sort_keys=True,ensure_ascii=False)+("|search" if searchable else ""))
+    cached=VINTED_FACET_CACHE.get(key)
+    if cached and time.monotonic()-cached[0]<3600: return cached[1]
+    params=dict(context)
+    if searchable:
+        params.update({"filter_search_code":code,"filter_search_text":search_text})
+        path="/svc-filters/filters/search"
+    else:
+        params.update({"filter_code":code,"search_text":search_text})
+        path="/svc-filters/filters/facets"
+    data=vinted_api_get(path,params)
+    options=[]
+    def walk(values):
+        for value in values or []:
+            if isinstance(value,dict):
+                if value.get("id") is not None and value.get("title"): options.append(value)
+                walk(value.get("options"))
+    walk(data.get("options",[]))
+    VINTED_FACET_CACHE[key]=(time.monotonic(),options)
+    return options
+
+
+def vinted_filter_ids(code: str, values: list[str], context:dict[str,Any]|None=None, searchable:bool=False) -> list[str]:
+    ids=[]
+    def norm(value):
+        raw=unicodedata.normalize("NFKD",str(value)).casefold()
+        return "".join(ch for ch in raw if ch.isalnum())
+    for value in values:
+        options=vinted_facet_options(code,str(value),context,searchable)
+        wanted=norm(value)
+        match=next((option for option in options if norm(option.get("title"))==wanted),None)
+        if match: ids.append(str(match["id"]))
+    return list(dict.fromkeys(ids))
+
+
+def flatten_vinted_options(options: list[dict[str,Any]], parents:tuple[str,...]=()) -> list[dict[str,str]]:
+    flattened=[]
+    for option in options:
+        if not isinstance(option,dict) or option.get("id") is None or not option.get("title"): continue
+        title=str(option["title"])
+        path=parents+(title,)
+        children=option.get("options") or []
+        if children:
+            flattened.extend(flatten_vinted_options(children,path))
+        else:
+            flattened.append({"id":str(option["id"]),"title":title,"label":" > ".join(path)})
+    return flattened
+
+
+def vinted_filter_payload(query:str="",selected_categories:list[str]|None=None) -> dict[str,Any]:
+    selected_categories=selected_categories or []
+    catalog_options=vinted_catalogs()
+    def norm(value): return "".join(ch for ch in unicodedata.normalize("NFKD",str(value)).casefold() if ch.isalnum())
+    category_ids=[]
+    for category in selected_categories:
+        exact=[o for o in catalog_options if norm(o["label"])==norm(category) or norm(o["title"])==norm(category)]
+        category_ids.extend(o["id"] for o in exact)
+    context={"page":1,"per_page":96,"order":"relevance"}
+    if query: context["search_text"]=query
+    if category_ids: context["attribute_ids[catalog]"]=",".join(dict.fromkeys(category_ids))
+    descriptors=vinted_api_get("/svc-filters/filters",context).get("filters",[])
+    codes={d.get("code") for d in descriptors if isinstance(d,dict)}
+    options={}
+    for code in ("size","status","color","material"):
+        if code in codes:
+            raw=vinted_facet_options(code,query,context)
+            options[code]=flatten_vinted_options(raw)
+    return {"locale":"sv-SE","categories":catalog_options,"filters":descriptors,"options":options}
+
+
+def vinted_search(filters: dict[str,Any], sort: str = "newest") -> list[dict[str,Any]]:
+    keywords=[str(x).strip() for x in filters.get("keywords",[]) if str(x).strip()]
+    brands=[str(x).strip() for x in filters.get("brands",[]) if str(x).strip()]
+    categories=[str(x).strip() for x in filters.get("categories",[]) if str(x).strip()]
+    params: dict[str,Any]={"page":1,"per_page":96,"order":{"newest":"newest_first","cheapest":"price_low_to_high","expensive":"price_high_to_low"}.get(sort,"newest_first"),"currency":"SEK"}
+    query=keywords
+    applied=[]
+    catalog_options=vinted_catalogs() if categories else []
+    for category in categories:
+        exact=[option for option in catalog_options if option["title"].casefold()==category.casefold() or option["label"].casefold()==category.casefold()]
+        choices=exact or [option for option in catalog_options if category.casefold() in option["title"].casefold()]
+        if choices:
+            params["attribute_ids[catalog]"]=",".join(dict.fromkeys(option["id"] for option in choices))
+            applied.append("categories")
+        else: query.append(category)
+    context=dict(params)
+    for group,code in (("brands","brand"),("sizes","size"),("conditions","status"),("colors","color"),("materials","material")):
+        values=[str(x).strip() for x in filters.get(group,[]) if str(x).strip()]
+        ids=vinted_filter_ids(code,values,context,searchable=code=="brand") if values else []
+        if ids:
+            params[f"attribute_ids[{code}]"]=",".join(ids)
+            if len(ids)==len(values): applied.append(group)
+            context[f"attribute_ids[{code}]"]=",".join(ids)
+        if group=="brands" and len(ids)<len(values): query.extend(value for value in values if vinted_filter_ids(code,[value],context,searchable=True)==[])
+    if query: params["search_text"]=" ".join(query)
+    if filters.get("price_min") not in (None,""): params["price_from"]=filters["price_min"]
+    if filters.get("price_max") not in (None,""): params["price_to"]=filters["price_max"]
+    data=vinted_api_get("/svc-catalogue/items",params)
+    rows=data.get("items",[])
+    out=[]
+    for x in rows:
+        if not isinstance(x,dict) or x.get("id") is None or not x.get("title"): continue
+        price=x.get("price") or {}
+        amount=price.get("amount") if isinstance(price,dict) else price
+        currency=(price.get("currency_code") if isinstance(price,dict) else "SEK") or "SEK"
+        try: amount=round(float(amount)*sek_rate(str(currency)),2) if amount is not None else None
+        except (ValueError,TypeError): amount=None
+        box=x.get("item_box") or {}
+        first_line=str(box.get("first_line") or "")
+        second_line=str(box.get("second_line") or "")
+        parts=[part.strip() for part in second_line.split("·")]
+        image=(x.get("photo") or {}).get("url")
+        url=str(x.get("url") or "")
+        if url.startswith("/"): url="https://www.vinted.se"+url
+        item={"platform":"Vinted","source_id":str(x["id"]),"title":str(x["title"]),"price":amount,"currency":"SEK","image":image,"url":url,"brand":first_line or None,"size":parts[0] if len(parts)>1 else None,"condition":parts[1] if len(parts)>1 else None,"color":None,"material":None,"status":"unknown","_filters_applied":applied}
+        out.append(item)
+    return out
+
+
 def json_feed_search(platform: str, filters: dict[str, Any]) -> list[dict[str, Any]]:
     """Fetch a user-configured JSON search endpoint; never fabricate listings.
 
@@ -194,6 +387,9 @@ def json_feed_search(platform: str, filters: dict[str, Any]) -> list[dict[str, A
 
 def search_platform(platform: str, filters: dict[str, Any], sort: str = "newest") -> list[dict[str, Any]]:
     if platform == "Tradera": return tradera_search(filters,sort)
+    if platform=="Vinted":
+        if secret_or_env("VINTED_FEED_URL"): return json_feed_search(platform,filters)
+        return vinted_search(filters,sort)
     if platform in PLATFORM_KEYS: return json_feed_search(platform, filters)
     return []
 
@@ -204,6 +400,7 @@ def matches(item: dict[str,Any], f:dict[str,Any]) -> bool:
     for k in ("keywords","brands","sizes","categories","conditions","colors","materials"):
         vals=f.get(k,[])
         if not vals: continue
+        if k in item.get("_filters_applied",[]): continue
         # multi-values are OR. Each filter group combines with AND.
         if not any(norm(v) in text for v in vals):
             # For filters unavailable from a source, query fallback can match title text.
@@ -323,15 +520,25 @@ def update_search_settings(sid:int,payload:dict[str,Any]):
 async def refresh(sid:int):
     await refresh_search(sid); return {"ok":True}
 
+
+@app.get("/api/vinted/filter-options")
+def vinted_filter_options_api(query:str="",categories:str=""):
+    try:
+        selected=[x.strip() for x in categories.split("||") if x.strip()]
+        return vinted_filter_payload(query[:160],selected)
+    except RuntimeError as exc:
+        raise HTTPException(502,str(exc)) from exc
+
 @app.get("/api/status")
 def status():
     configured=bool((get_secret("TRADERA_APP_ID") or os.getenv("TRADERA_APP_ID")) and (get_secret("TRADERA_APP_KEY") or os.getenv("TRADERA_APP_KEY")))
     states={}
     for p in PLATFORMS:
         if p=="Tradera": states[p]="configured" if configured else "requires developer credentials"
+        elif p=="Vinted": states[p]="ready (Vinted Sverige)" if not secret_or_env("VINTED_FEED_URL") else "configured (custom feed)"
         elif p in PLATFORM_KEYS:
             prefix=PLATFORM_KEYS[p]
-            states[p]="configured" if secret_or_env(f"{prefix}_FEED_URL") else "requires a JSON API/feed endpoint"
+            states[p]="configured (custom feed)" if secret_or_env(f"{prefix}_FEED_URL") else "requires a JSON API/feed endpoint"
         else: states[p]="no connector available"
     with db() as c: errors={r["platform"]:r["message"] for r in c.execute("SELECT platform,message FROM connector_status WHERE state='error'")}
     return {"tradera_configured":configured,"platforms":states,"errors":errors}
