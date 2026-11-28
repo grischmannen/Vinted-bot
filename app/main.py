@@ -20,8 +20,10 @@ from fastapi import Request
 
 ROOT = Path(__file__).resolve().parent
 DB_PATH = os.getenv("DATABASE_PATH", str(ROOT.parent / "market-search.db"))
-PLATFORMS = ["Vinted", "Plick", "Sellpy", "Depop", "Grailed", "Vestiaire Collective", "Tradera", "Ekvinta", "Unmarket", "Loopi", "Nucha", "Thrift+"]
-PLATFORM_KEYS = {"Vinted":"VINTED", "Plick":"PLICK", "Sellpy":"SELLPY", "Depop":"DEPOP", "Grailed":"GRAILED", "Vestiaire Collective":"VESTIAIRE", "Ekvinta":"EKVINTA", "Unmarket":"UNMARKET", "Loopi":"LOOPI", "Nucha":"NUCHA", "Thrift+":"THRIFTPLUS"}
+PLATFORMS = ["Vinted", "Plick", "Sellpy", "Tradera", "Depop", "Grailed", "Ekvinta"]
+PLATFORM_KEYS = {"Vinted":"VINTED", "Plick":"PLICK", "Sellpy":"SELLPY", "Depop":"DEPOP", "Grailed":"GRAILED"}
+MARKET_TO_PLATFORM = {"vinted sverige":"Vinted","plick sverige":"Plick","sellpy sverige":"Sellpy","tradera sverige":"Tradera","depop":"Depop","depop uk":"Depop","depop us":"Depop","grailed":"Grailed","ekvinta":"Ekvinta","ekvinta eu":"Ekvinta"}
+PLATFORM_TO_MARKET = {"Vinted":"Vinted Sverige","Plick":"Plick Sverige","Sellpy":"Sellpy Sverige","Tradera":"Tradera Sverige","Depop":"Depop","Grailed":"Grailed","Ekvinta":"Ekvinta"}
 DB_LOCK = asyncio.Lock()
 FX_CACHE: dict[str,tuple[float,float]] = {}
 VINTED_SESSION = None
@@ -35,7 +37,10 @@ TRADERA_CATEGORY_CACHE: tuple[float,list[dict[str,Any]]] | None = None
 TRADERA_CATEGORY_TTL = 86400
 SELLPY_DEFAULTS = {"application_id":"M6WNFR0LVI","search_key":"313e09c3b00b6e2da5dbe382cd1c8f4b"}
 GRAILED_DEFAULTS = {"application_id":"MNRWEFSS2Q","search_key":"c89dbaddf15fe70e1941a109bf7c2a3d"}
+GRAILED_FACET_CACHE: dict[str,tuple[float,dict[str,dict[str,int]]]] = {}
 DEPOP_SIZE_CACHE: tuple[float,dict[str,list[str]]] | None = None
+EKVINTA_API_BASE = "https://ekvinta.com/wp-json/wc/store/v1"
+EKVINTA_CATALOG_CACHE: tuple[float,dict[str,Any]] | None = None
 SELLPY_INDEXES = {"newest":"prod_marketItem_se_saleStartedAt_desc","cheapest":"prod_marketItem_se_price_asc","expensive":"prod_marketItem_se_price_desc_virtual"}
 GRAILED_INDEXES = {"newest":"Listing_by_date_added_production","cheapest":"Listing_by_low_price_production","expensive":"Listing_by_high_price_production"}
 CATEGORY_GROUPS = [
@@ -94,6 +99,31 @@ def init_db():
             DROP TABLE items_old;
             """)
         c.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('general',?)", (json.dumps(GENERAL_DEFAULTS),))
+        for row in c.execute("SELECT id,markets,platforms FROM searches").fetchall():
+            try: old_markets=json.loads(row["markets"])
+            except (TypeError,ValueError): old_markets=[]
+            try: old_platforms=json.loads(row["platforms"])
+            except (TypeError,ValueError): old_platforms=[]
+            cleaned_markets=[]
+            cleaned_platforms=[]
+            for market in old_markets:
+                platform=MARKET_TO_PLATFORM.get(str(market).casefold())
+                canonical=PLATFORM_TO_MARKET.get(platform or "")
+                if canonical and canonical not in cleaned_markets:
+                    cleaned_markets.append(canonical)
+                    cleaned_platforms.append(platform)
+            if not cleaned_platforms:
+                for platform in old_platforms:
+                    if platform in PLATFORMS and platform not in cleaned_platforms:
+                        cleaned_platforms.append(platform)
+                        cleaned_markets.append(PLATFORM_TO_MARKET[platform])
+            if cleaned_markets!=old_markets or cleaned_platforms!=old_platforms:
+                c.execute("UPDATE searches SET markets=?,platforms=? WHERE id=?",(json.dumps(cleaned_markets),json.dumps(cleaned_platforms),row["id"]))
+        c.execute(f"DELETE FROM items WHERE platform NOT IN ({','.join('?' for _ in PLATFORMS)})",tuple(PLATFORMS))
+        unsupported_prefixes=("VESTIAIRE","UNMARKET","LOOPI","NUCHA","THRIFTPLUS","EKVINTA")
+        for prefix in unsupported_prefixes:
+            c.execute("DELETE FROM settings WHERE key LIKE ?",(f"secret:{prefix}_%",))
+        c.execute("DELETE FROM connector_status WHERE platform NOT IN ("+",".join("?" for _ in PLATFORMS)+")",tuple(PLATFORMS))
 
 
 def fernet() -> Fernet:
@@ -169,7 +199,7 @@ def merge_market_categories(raw_categories:list[dict[str,str]])->list[dict[str,s
     order={name:index for index,(name,_) in enumerate(CATEGORY_GROUPS)}
     result=[]
     for name,sources in sorted(grouped.items(),key=lambda entry:(order.get(entry[0],len(order)),entry[0].casefold())):
-        source_labels=", ".join(source for source in ("Vinted","Plick","Sellpy","Tradera","Depop","Grailed") if source in sources)
+        source_labels=", ".join(source for source in ("Vinted","Plick","Sellpy","Tradera","Depop","Grailed","Ekvinta") if source in sources)
         result.append({"id":name,"value":name,"title":name,"label":f"{name} · {source_labels}" if source_labels else name})
     return result
 
@@ -697,8 +727,13 @@ def grailed_size_values(values:list[str])->list[str]:
 
 
 def grailed_facets(query:str="")->dict[str,dict[str,int]]:
-    data=grailed_api_search("Listing_by_heat_production",{"query":query,"hitsPerPage":0,"facets":["category_path","size","condition","color","department","strata"],"maxValuesPerFacet":1000})
-    return data.get("facets",{}) if isinstance(data.get("facets"),dict) else {}
+    key=query.casefold()
+    cached=GRAILED_FACET_CACHE.get(key)
+    if cached and time.monotonic()-cached[0]<3600: return cached[1]
+    data=grailed_api_search("Listing_by_heat_production",{"query":query,"hitsPerPage":0,"facets":["category_path","size","condition","color","department","strata","designers.name"],"maxValuesPerFacet":1000})
+    facets=data.get("facets",{}) if isinstance(data.get("facets"),dict) else {}
+    GRAILED_FACET_CACHE[key]=(time.monotonic(),facets)
+    return facets
 
 
 def grailed_filter_options(query:str="")->dict[str,Any]:
@@ -732,8 +767,15 @@ def grailed_search(filters:dict[str,Any],sort:str="newest")->list[dict[str,Any]]
         if cleaned:
             facet_filters.append([f"{attribute}:{value}" for value in cleaned])
     brands=[str(x).strip() for x in filters.get("brands",[]) if str(x).strip()]
-    add_facet("designers.name",brands)
-    if brands: applied.append("brands")
+    if brands:
+        brand_facets=grailed_facets(query).get("designers.name",{})
+        matched_brands=[]
+        for value in brands:
+            normalized=normalize_category(value)
+            matched_brands.extend(str(option) for option in brand_facets if normalize_category(option)==normalized)
+        matched_brands=list(dict.fromkeys(matched_brands))
+        add_facet("designers.name",matched_brands)
+        if len(matched_brands)>=len({normalize_category(x) for x in brands}): applied.append("brands")
     sizes=grailed_size_values(filters.get("sizes",[]))
     add_facet("size",sizes)
     if sizes: applied.append("sizes")
@@ -922,6 +964,250 @@ def sellpy_search(filters:dict[str,Any],sort:str="newest")->list[dict[str,Any]]:
     return out
 
 
+def ekvinta_api_list(client:httpx.Client,path:str,params:dict[str,Any]|None=None)->list[dict[str,Any]]:
+    rows=[]
+    page=1
+    while page<=20:
+        query={"page":page,"per_page":100}
+        if params: query.update(params)
+        response=client.get(f"{EKVINTA_API_BASE}{path}",params=query)
+        response.raise_for_status()
+        batch=response.json()
+        if not isinstance(batch,list) or not batch: break
+        rows.extend(item for item in batch if isinstance(item,dict))
+        try: total_pages=int(response.headers.get("X-WP-TotalPages",page))
+        except (TypeError,ValueError): total_pages=page
+        if page>=total_pages or len(batch)<100: break
+        page+=1
+    return rows
+
+
+def ekvinta_catalog_data()->dict[str,Any]:
+    global EKVINTA_CATALOG_CACHE
+    if EKVINTA_CATALOG_CACHE and time.monotonic()-EKVINTA_CATALOG_CACHE[0]<21600:
+        return EKVINTA_CATALOG_CACHE[1]
+    try:
+        import html
+        with httpx.Client(timeout=30,follow_redirects=True,headers={"Accept":"application/json","User-Agent":"MarketSearch/1.0"}) as client:
+            categories=ekvinta_api_list(client,"/products/categories")
+            brands=ekvinta_api_list(client,"/products/brands")
+            attributes=ekvinta_api_list(client,"/products/attributes")
+            catalog={"categories":categories,"brands":brands,"attributes":{}}
+            needed={"gender","colour","material","size","waist","length","fit","sleeve length","collar"}
+            for attribute in attributes:
+                name=html.unescape(str(attribute.get("name") or ""))
+                if name.casefold() not in needed: continue
+                terms=ekvinta_api_list(client,f"/products/attributes/{attribute['id']}/terms")
+                catalog["attributes"][name.casefold()]={"id":attribute["id"],"name":name,"taxonomy":attribute.get("taxonomy"),"terms":terms}
+    except (httpx.HTTPError,ValueError,KeyError) as exc:
+        raise RuntimeError(f"Ekvintas publika produkt-API kunde inte läsas: {exc}") from exc
+    EKVINTA_CATALOG_CACHE=(time.monotonic(),catalog)
+    return catalog
+
+
+def ekvinta_filter_options()->dict[str,Any]:
+    import html
+    catalog=ekvinta_catalog_data()
+    shared={name for name,_ in CATEGORY_GROUPS}
+    categories=[]
+    special=[]
+    special_seen=set()
+    for category in catalog["categories"]:
+        title=html.unescape(str(category.get("name") or ""))
+        if category.get("count",1)==0: continue
+        if category_name(title) in shared:
+            categories.append({"platform":"Ekvinta","id":str(category.get("id")),"title":title,"label":title})
+        if "memorabilia" in str(category.get("slug") or "").casefold() and "sports-memorabilia" not in special_seen:
+            special.append({"id":"sports-memorabilia","title":"Sports Memorabilia","label":"Sports Memorabilia"})
+            special_seen.add("sports-memorabilia")
+    options={"size":[],"status":[],"color":[],"material":[],"gender":[],"special_categories":special}
+    for key in ("size","waist","length"):
+        attribute=catalog["attributes"].get(key,{})
+        for term in attribute.get("terms",[]):
+            title=html.unescape(str(term.get("name") or ""))
+            if title and title.casefold() not in {x["label"].casefold() for x in options["size"]}:
+                options["size"].append({"id":str(term.get("slug") or title),"title":title,"label":title})
+    for key,target in (("colour","color"),("material","material"),("gender","gender")):
+        for term in catalog["attributes"].get(key,{}).get("terms",[]):
+            title=html.unescape(str(term.get("name") or ""))
+            if title and title.casefold() not in {x["label"].casefold() for x in options[target]}:
+                options[target].append({"id":str(term.get("slug") or title),"title":title,"label":title})
+    return {"categories":categories,"options":options}
+
+
+def ekvinta_term_slugs(catalog:dict[str,Any],attribute_name:str,values:list[str])->list[str]:
+    attributes=catalog["attributes"].get(attribute_name.casefold(),{})
+    terms=attributes.get("terms",[])
+    aliases={
+        "svart":["black"],"vit":["white"],"grå":["grey","gray"],"gra":["grey","gray"],"blå":["blue"],"bla":["blue"],
+        "marinblå":["navy","navy blue"],"marinbla":["navy","navy blue"],"brun":["brown"],"grön":["green"],"gron":["green"],
+        "röd":["red"],"rod":["red"],"rosa":["pink"],"lila":["purple"],"gul":["yellow"],"flerfargad":["multi","multicolour","multicolor"],
+        "bomull":["cotton"],"ull":["wool"],"lin":["linen"],"skinn":["leather"],"mocka":["suede"],"silke":["silk"],"viskos":["viscose"],"akryl":["acrylic"],
+        "herr":["male","men","mens"],"man":["male","men","mens"],"dam":["female","women","womens"],"kvinna":["female","women","womens"],
+        "barn":["kids","children"],"unisex":["unisex"],
+    }
+    def norm(value): return normalize_category(value)
+    slugs=[]
+    for value in values:
+        candidates=[str(value)]
+        candidates.extend(aliases.get(norm(value),[]))
+        wanted={norm(candidate) for candidate in candidates}
+        matched=next((term for term in terms if norm(term.get("name")) in wanted or norm(term.get("slug")) in wanted),None)
+        if matched and matched.get("slug"):
+            slugs.append(str(matched["slug"]))
+    return list(dict.fromkeys(slugs))
+
+
+def ekvinta_condition(description:str)->str|None:
+    import re
+    import html
+    clean=html.unescape(re.sub(r"<[^>]*>"," ",description or ""))
+    value=normalize_category(clean)
+    if any(term in value for term in ("brandnew","newwithtags","newandunused","unusedwithtags")):
+        return "Ny med prislapp"
+    if any(term in value for term in ("newwithouttags","newnotags","unusedwithouttags")):
+        return "Ny utan prislapp"
+    if any(term in value for term in ("excellentcondition","verygoodcondition","like new","likenew")):
+        return "Mycket bra"
+    if any(term in value for term in ("faircondition","heavilyworn","significantwear")):
+        return "Slitet"
+    if any(term in value for term in ("goodusedcondition","goodcondition","usedcondition")):
+        return "Gott skick"
+    return None
+
+
+def ekvinta_search(filters:dict[str,Any],sort:str="newest")->list[dict[str,Any]]:
+    import html
+    catalog=ekvinta_catalog_data()
+    params_base:dict[str,Any]={"per_page":100,"catalog_visibility":"visible"}
+    orderby={"newest":"date","cheapest":"price","expensive":"price"}.get(sort,"date")
+    order="desc" if sort in {"newest","expensive"} else "asc"
+    params_base.update({"orderby":orderby,"order":order})
+    applied=[]
+    categories=[str(x).strip() for x in filters.get("categories",[]) if str(x).strip()]
+    category_slugs=[]
+    for category in catalog["categories"]:
+        title=html.unescape(str(category.get("name") or ""))
+        matched_categories=[selected for selected in categories if category_matches(selected,title)]
+        if category.get("count",1)>0 and matched_categories:
+            category_slugs.append(str(category.get("slug") or ""))
+    all_categories_mapped=all(any(category_matches(selected,html.unescape(str(category.get("name") or ""))) and category.get("count",1)>0 for category in catalog["categories"]) for selected in categories)
+    if categories and category_slugs and all_categories_mapped:
+        params_base["category"]=",".join(dict.fromkeys(x for x in category_slugs if x))
+        applied.append("categories")
+
+    brands=[str(x).strip() for x in filters.get("brands",[]) if str(x).strip()]
+    available_brands=catalog["brands"]
+    brand_slugs=[]
+    for value in brands:
+        normalized=normalize_category(value)
+        match=next((brand for brand in available_brands if normalize_category(html.unescape(str(brand.get("name") or "")))==normalized or normalize_category(brand.get("slug"))==normalized),None)
+        if match and match.get("slug"): brand_slugs.append(str(match["slug"]))
+    if brands and len(brand_slugs)==len(brands):
+        params_base["brand"]=",".join(dict.fromkeys(brand_slugs))
+        applied.append("brands")
+
+    attr_groups=[]
+    sizes=[str(x).strip() for x in filters.get("sizes",[]) if str(x).strip()]
+    size_attributes={}
+    for size in sizes:
+        attribute_name="waist" if size.casefold().startswith("w") else "length" if size.casefold().startswith("l") else "size"
+        size_attributes.setdefault(attribute_name,[]).append(size)
+    if len(size_attributes)==1:
+        attribute_name,values=next(iter(size_attributes.items()))
+        slugs=ekvinta_term_slugs(catalog,attribute_name,values)
+        attribute=catalog["attributes"].get(attribute_name,{})
+        if slugs and len(slugs)==len(values) and attribute.get("taxonomy"):
+            attr_groups.append((str(attribute["taxonomy"]),slugs,"sizes"))
+
+    for group,attribute_name,values in (
+        ("colors","colour",[str(x).strip() for x in filters.get("colors",[]) if str(x).strip()]),
+        ("materials","material",[str(x).strip() for x in filters.get("materials",[]) if str(x).strip()]),
+        ("genders","gender",[str(x).strip() for x in filters.get("genders",[]) if str(x).strip()]),
+    ):
+        if not values: continue
+        slugs=ekvinta_term_slugs(catalog,attribute_name,values)
+        attribute=catalog["attributes"].get(attribute_name,{})
+        if slugs and len(slugs)==len(values) and attribute.get("taxonomy"):
+            attr_groups.append((str(attribute["taxonomy"]),slugs,group))
+
+    search_groups=[]
+    keywords=[str(x).strip() for x in filters.get("keywords",[]) if str(x).strip()]
+    if keywords:
+        search_groups.extend(keywords)
+    elif brands and len(brand_slugs)!=len(brands):
+        search_groups.extend(brands)
+    if not search_groups: search_groups=[""]
+    base_attributes=list(attr_groups)
+    params_base_attrs={}
+    for index,(taxonomy,slugs,group) in enumerate(base_attributes):
+        params_base_attrs[f"attributes[{index}][attribute]"]=taxonomy
+        params_base_attrs[f"attributes[{index}][slug]"]=",".join(slugs)
+        if group not in applied: applied.append(group)
+    if base_attributes:
+        params_base_attrs["attribute_relation"]="and"
+    if filters.get("price_min") not in (None,"") or filters.get("price_max") not in (None,""):
+        rate=sek_rate("EUR")
+        minor=100
+        if filters.get("price_min") not in (None,""):
+            params_base["min_price"]=str(round(float(filters["price_min"])/rate*minor))
+        if filters.get("price_max") not in (None,""):
+            params_base["max_price"]=str(round(float(filters["price_max"])/rate*minor))
+
+    special=[str(x).strip().casefold() for x in filters.get("special_categories",[]) if str(x).strip()]
+    memorabilia=[str(c.get("slug")) for c in catalog["categories"] if "memorabilia" in str(c.get("slug") or "").casefold()]
+    if "sports memorabilia" in special or "sport" in special:
+        if memorabilia:
+            params_base["category"]=",".join(memorabilia)
+            applied.append("special_categories")
+            if "categories" in applied: applied.remove("categories")
+
+    out=[]
+    seen=set()
+    try:
+        with httpx.Client(timeout=30,follow_redirects=True,headers={"Accept":"application/json","User-Agent":"MarketSearch/1.0"}) as client:
+            for term in dict.fromkeys(search_groups):
+                params={**params_base,**params_base_attrs}
+                if term: params["search"]=term
+                for page in range(1,101):
+                    params["page"]=page
+                    response=client.get(f"{EKVINTA_API_BASE}/products",params=params)
+                    response.raise_for_status()
+                    rows=response.json()
+                    if not isinstance(rows,list) or not rows: break
+                    for product in rows:
+                        if not isinstance(product,dict) or not product.get("id") or str(product["id"]) in seen: continue
+                        seen.add(str(product["id"]))
+                        attrs={str(a.get("name") or "").casefold():[html.unescape(str(t.get("name") or "")) for t in a.get("terms",[]) if isinstance(t,dict)] for a in product.get("attributes",[]) if isinstance(a,dict)}
+                        categories_value=[html.unescape(str(c.get("name") or "")) for c in product.get("categories",[]) if isinstance(c,dict)]
+                        brand_values=[html.unescape(str(b.get("name") or "")) for b in product.get("brands",[]) if isinstance(b,dict)]
+                        price_data=product.get("prices") or {}
+                        currency=str(price_data.get("currency_code") or "EUR").upper()
+                        try:
+                            amount=float(price_data.get("price"))/10**int(price_data.get("currency_minor_unit",2))
+                            amount=round(amount*sek_rate(currency),2)
+                        except (ValueError,TypeError): amount=None
+                        images=product.get("images") or []
+                        image=images[0].get("thumbnail") or images[0].get("src") if images and isinstance(images[0],dict) else None
+                        title=html.unescape(str(product.get("name") or "")).strip()
+                        description=html.unescape(str(product.get("description") or ""))
+                        waist=attrs.get("waist",[])
+                        length=attrs.get("length",[])
+                        size_values=attrs.get("size",[])
+                        size_label=" ".join(waist+length) if waist or length else ", ".join(size_values)
+                        color=", ".join(attrs.get("colour",[])) or None
+                        material=", ".join(attrs.get("material",[])) or None
+                        gender=", ".join(attrs.get("gender",[])) or None
+                        in_stock=product.get("is_in_stock") is not False
+                        out.append({"platform":"Ekvinta","source_id":str(product["id"]),"title":title,"description":description,"price":amount,"currency":"SEK","image":image,"url":product.get("permalink"),"brand":", ".join(brand_values) or None,"size":size_label or None,"condition":ekvinta_condition(description),"color":color,"material":material,"category":" > ".join(categories_value),"gender":gender,"status":"unknown" if in_stock else "sold","_filters_applied":list(applied)})
+                    try: total_pages=int(response.headers.get("X-WP-TotalPages",page))
+                    except (TypeError,ValueError): total_pages=page
+                    if page>=total_pages or len(rows)<100: break
+    except (httpx.HTTPError,ValueError) as exc:
+        raise RuntimeError(f"Ekvintas live-sökning misslyckades: {exc}") from exc
+    return out
+
+
 def json_feed_search(platform: str, filters: dict[str, Any]) -> list[dict[str, Any]]:
     """Fetch a user-configured JSON search endpoint; never fabricate listings.
 
@@ -1021,9 +1307,11 @@ def depop_apish_search(filters:dict[str,Any],sort:str="newest")->list[dict[str,A
     brands=[str(x).strip() for x in filters.get("brands",[]) if str(x).strip()]
     if brands:
         def slugify(value:str)->str:
-            normalized=unicodedata.normalize("NFKD",value).encode("ascii","ignore").decode().casefold()
+            normalized=unicodedata.normalize("NFKD",value.replace("’","'")).encode("ascii","ignore").decode().casefold()
             return "-".join(part for part in "".join(ch if ch.isalnum() else " " for ch in normalized).split() if part)
-        params["brands"]=",".join(slugify(x) for x in brands)
+        unique_brands={}
+        for value in brands: unique_brands.setdefault(normalize_category(value),slugify(value))
+        params["brands"]=",".join(unique_brands.values())
         applied.append("brands")
     sizes=[str(x).strip() for x in filters.get("sizes",[]) if str(x).strip()]
     if sizes:
@@ -1108,6 +1396,7 @@ def search_platform(platform: str, filters: dict[str, Any], sort: str = "newest"
     if platform=="Depop":
         if secret_or_env("DEPOP_FEED_URL"): return json_feed_search(platform,filters)
         return depop_apish_search(filters,sort)
+    if platform=="Ekvinta": return ekvinta_search(filters,sort)
     if platform in PLATFORM_KEYS: return json_feed_search(platform, filters)
     return []
 
@@ -1117,7 +1406,7 @@ def matches(item: dict[str,Any], f:dict[str,Any]) -> bool:
     def brand_norm(v):
         raw=unicodedata.normalize("NFKD",str(v or "")).casefold()
         return "".join(ch for ch in raw if ch.isalnum())
-    text=" ".join([norm(item.get(k)) for k in ("title","brand","size","condition","color","material","category","gender")])
+    text=" ".join([norm(item.get(k)) for k in ("title","description","brand","size","condition","color","material","category","gender")])
     for k in ("keywords","brands","sizes","categories","conditions","colors","materials","genders","special_categories"):
         vals=f.get(k,[])
         if not vals: continue
@@ -1129,6 +1418,10 @@ def matches(item: dict[str,Any], f:dict[str,Any]) -> bool:
         elif k=="sizes":
             listed=norm(item.get("size"))
             matched=any(norm(v) in listed or (norm(v).startswith("eu") and listed==norm(v)[2:]) for v in vals)
+        elif k=="conditions":
+            item_condition=normalize_category(item.get("condition"))
+            equivalents={"bra":{"bra","gottskick"},"gottskick":{"bra","gottskick"}}
+            matched=any(normalize_category(v) in equivalents.get(normalize_category(v),{normalize_category(v)}) and item_condition in equivalents.get(normalize_category(v),{normalize_category(v)}) for v in vals)
         else:
             matched=any(norm(v) in text for v in vals)
         if not matched:
@@ -1230,9 +1523,8 @@ async def create_search(payload:dict[str,Any]):
         row=c.execute("SELECT value FROM settings WHERE key='general'").fetchone()
     defaults=GENERAL_DEFAULTS | (json.loads(row[0]) if row else {})
     interval=max(15,min(86400,int(payload.get("interval_seconds",defaults["default_interval_seconds"]))))
-    markets=payload.get("markets",["Vinted Sverige"])
-    market_to_platform={"vinted sverige":"Vinted","plick sverige":"Plick","sellpy sverige":"Sellpy","tradera sverige":"Tradera","depop":"Depop","depop uk":"Depop","depop us":"Depop","grailed":"Grailed","vestiaire collective eu":"Vestiaire Collective","ekvinta eu":"Ekvinta","unmarket eu":"Unmarket","loopi uk":"Loopi","nucha uk":"Nucha","thrift+ uk":"Thrift+"}
-    selected_platforms=list(dict.fromkeys(market_to_platform.get(str(m).casefold()) for m in markets if market_to_platform.get(str(m).casefold())))
+    markets=payload.get("markets",list(PLATFORM_TO_MARKET.values()))
+    selected_platforms=list(dict.fromkeys(MARKET_TO_PLATFORM.get(str(m).casefold()) for m in markets if MARKET_TO_PLATFORM.get(str(m).casefold())))
     if not selected_platforms and "markets" in payload:
         raise HTTPException(400,"Välj minst en marknad")
     if not selected_platforms:
@@ -1250,8 +1542,7 @@ async def edit_search(sid:int,payload:dict[str,Any]):
     name=str(raw_name).strip()[:80]
     if not name: raise HTTPException(400,"Namn krävs")
     markets=payload.get("markets",[])
-    market_to_platform={"vinted sverige":"Vinted","plick sverige":"Plick","sellpy sverige":"Sellpy","tradera sverige":"Tradera","depop":"Depop","depop uk":"Depop","depop us":"Depop","grailed":"Grailed","vestiaire collective eu":"Vestiaire Collective","ekvinta eu":"Ekvinta","unmarket eu":"Unmarket","loopi uk":"Loopi","nucha uk":"Nucha","thrift+ uk":"Thrift+"}
-    selected_platforms=list(dict.fromkeys(market_to_platform.get(str(m).casefold()) for m in markets if market_to_platform.get(str(m).casefold())))
+    selected_platforms=list(dict.fromkeys(MARKET_TO_PLATFORM.get(str(m).casefold()) for m in markets if MARKET_TO_PLATFORM.get(str(m).casefold())))
     if not selected_platforms: raise HTTPException(400,"Välj minst en marknad")
     sort=payload.get("sort","newest")
     if sort not in {"newest","cheapest","expensive"}: raise HTTPException(400,"Ogiltig sortering")
@@ -1299,7 +1590,7 @@ def vinted_filter_options_api(query:str="",categories:str=""):
 @app.get("/api/market-filter-options")
 def market_filter_options_api(markets:str="",query:str="",categories:str=""):
     selected={x.strip().casefold() for x in markets.split("||") if x.strip()}
-    platforms={"vinted sverige":"Vinted","plick sverige":"Plick","sellpy sverige":"Sellpy","tradera sverige":"Tradera","depop":"Depop","grailed":"Grailed"}
+    platforms={"vinted sverige":"Vinted","plick sverige":"Plick","sellpy sverige":"Sellpy","tradera sverige":"Tradera","depop":"Depop","grailed":"Grailed","ekvinta":"Ekvinta","ekvinta eu":"Ekvinta"}
     wanted={platforms[x] for x in selected if x in platforms}
     selected_categories=[x.strip() for x in categories.split("||") if x.strip()]
     result={"categories":[],"options":{"size":[],"status":[],"color":[],"material":[],"gender":[],"special_categories":[]}}
@@ -1361,6 +1652,11 @@ def market_filter_options_api(markets:str="",query:str="",categories:str=""):
             raw_categories.extend(grailed_options.get("categories",[]))
             for option_group in ("size","status","color","gender","special_categories"):
                 add(option_group,grailed_options.get("options",{}).get(option_group,[]))
+        if "Ekvinta" in wanted:
+            ekvinta_options=ekvinta_filter_options()
+            raw_categories.extend(ekvinta_options.get("categories",[]))
+            for option_group in ("size","color","material","gender","special_categories"):
+                add(option_group,ekvinta_options.get("options",{}).get(option_group,[]))
         if "Depop" in wanted and (secret_or_env("DEPOP_FEED_URL") or secret_or_env("DEPOP_API_KEY")):
             raw_categories.extend({"platform":"Depop","title":name,"label":name} for name,_ in CATEGORY_GROUPS)
         result["categories"]=merge_market_categories(raw_categories)
@@ -1379,6 +1675,7 @@ def status():
         elif p=="Sellpy": states[p]="ready (Sellpy Sverige)" if not secret_or_env("SELLPY_FEED_URL") else "configured (custom feed)"
         elif p=="Depop": states[p]="configured (authorized JSON feed)" if secret_or_env("DEPOP_FEED_URL") else "connected via API.SH" if secret_or_env("DEPOP_API_KEY") else "requires API.SH API key or a Depop-approved JSON search feed (direct endpoint returns HTTP 403)"
         elif p=="Grailed": states[p]="ready (live Grailed public search index)" if grailed_default("GRAILED_ALGOLIA_SEARCH_KEY") else "requires a Grailed search key"
+        elif p=="Ekvinta": states[p]="ready (public WooCommerce Store API)"
         elif p in PLATFORM_KEYS:
             prefix=PLATFORM_KEYS[p]
             states[p]="configured (custom feed)" if secret_or_env(f"{prefix}_FEED_URL") else "requires a JSON API/feed endpoint"
