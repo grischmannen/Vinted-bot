@@ -31,6 +31,8 @@ VINTED_CATALOG_CACHE: tuple[float,list[dict[str,Any]]] | None = None
 PLICK_OPTION_CACHE: tuple[float,dict[str,list[dict[str,str]]]] | None = None
 PLICK_SIZE_OPTION_CACHE: dict[tuple[str,...],tuple[float,list[dict[str,str]]]] = {}
 SELLPY_FACET_CACHE: dict[str,tuple[float,dict[str,list[str]]]] = {}
+TRADERA_CATEGORY_CACHE: tuple[float,list[dict[str,Any]]] | None = None
+TRADERA_CATEGORY_TTL = 86400
 SELLPY_DEFAULTS = {"application_id":"M6WNFR0LVI","search_key":"313e09c3b00b6e2da5dbe382cd1c8f4b"}
 SELLPY_INDEXES = {"newest":"prod_marketItem_se_saleStartedAt_desc","cheapest":"prod_marketItem_se_price_asc","expensive":"prod_marketItem_se_price_desc_virtual"}
 CATEGORY_GROUPS = [
@@ -124,8 +126,9 @@ def normalize_category(value:str)->str:
 def category_name(value:str)->str:
     leaf=str(value or "").split(">")[-1].strip()
     normalized=normalize_category(leaf)
+    tokens={normalize_category(part) for part in "".join(ch if ch.isalnum() else " " for ch in leaf.casefold()).split()}
     for canonical,aliases in CATEGORY_GROUPS:
-        if any(normalize_category(alias) in normalized for alias in aliases):
+        if any(normalize_category(alias) in tokens or (len(normalize_category(alias))>=5 and normalize_category(alias) in normalized) for alias in aliases):
             return canonical
     return leaf
 
@@ -144,7 +147,8 @@ def category_matches(selected:str,native:str)->bool:
     if selected_name==native_name:
         return True
     native_leaf=normalize_category(str(native or "").split(">")[-1])
-    return any(normalize_category(term) in native_leaf for term in category_terms(selected))
+    tokens={normalize_category(part) for part in "".join(ch if ch.isalnum() else " " for ch in str(native or "").split(">")[-1].casefold()).split()}
+    return any(normalize_category(term) in tokens or (len(normalize_category(term))>=5 and normalize_category(term) in native_leaf) for term in category_terms(selected))
 
 
 def merge_market_categories(raw_categories:list[dict[str,str]])->list[dict[str,str]]:
@@ -155,14 +159,59 @@ def merge_market_categories(raw_categories:list[dict[str,str]])->list[dict[str,s
         if not title:
             continue
         canonical=category_name(title)
+        if source=="Tradera" and canonical not in {name for name,_ in CATEGORY_GROUPS}:
+            continue
         if canonical:
             grouped.setdefault(canonical,set()).add(source)
     order={name:index for index,(name,_) in enumerate(CATEGORY_GROUPS)}
     result=[]
     for name,sources in sorted(grouped.items(),key=lambda entry:(order.get(entry[0],len(order)),entry[0].casefold())):
-        source_labels=", ".join(source for source in ("Vinted","Plick","Sellpy") if source in sources)
+        source_labels=", ".join(source for source in ("Vinted","Plick","Sellpy","Tradera") if source in sources)
         result.append({"id":name,"value":name,"title":name,"label":f"{name} · {source_labels}" if source_labels else name})
     return result
+
+
+def tradera_category_tree()->list[dict[str,Any]]:
+    global TRADERA_CATEGORY_CACHE
+    if TRADERA_CATEGORY_CACHE and time.monotonic()-TRADERA_CATEGORY_CACHE[0]<TRADERA_CATEGORY_TTL:
+        return TRADERA_CATEGORY_CACHE[1]
+    app_id=secret_or_env("TRADERA_APP_ID")
+    app_key=secret_or_env("TRADERA_APP_KEY")
+    if not app_id or not app_key:
+        return []
+    try:
+        response=httpx.get("https://api.tradera.com/v4/categories",headers={"X-App-Id":app_id,"X-App-Key":app_key},timeout=20)
+        response.raise_for_status()
+        roots=response.json()
+    except (httpx.HTTPError,ValueError) as exc:
+        raise RuntimeError(f"Traderas kategorier kunde inte hämtas: {exc}") from exc
+    flattened=[]
+    def walk(nodes,path=()):
+        for node in nodes or []:
+            if not isinstance(node,dict) or node.get("id") is None or not node.get("name"):
+                continue
+            title=str(node["name"])
+            current=path+(title,)
+            children=node.get("childCategories") or []
+            flattened.append({"id":str(node["id"]),"title":title,"label":" > ".join(current),"leaf":not bool(children)})
+            walk(children,current)
+    walk(roots if isinstance(roots,list) else roots.get("categories",[]))
+    TRADERA_CATEGORY_CACHE=(time.monotonic(),flattened)
+    return flattened
+
+
+def tradera_category_ids(categories:list[str])->list[str]:
+    tree=tradera_category_tree()
+    selected=[]
+    for category in categories:
+        canonical=category_name(category)
+        # Prefer a matching Tradera parent category so its official search includes
+        # all the native leaf categories below it. Fall back to matching leaves.
+        candidates=[node for node in tree if category_name(node["title"])==canonical and not node["leaf"]]
+        if not candidates:
+            candidates=[node for node in tree if node["leaf"] and category_matches(category,node["label"])]
+        selected.extend(node["id"] for node in candidates)
+    return list(dict.fromkeys(selected))
 
 
 def tradera_search(filters: dict[str, Any], sort: str = "newest") -> list[dict[str, Any]]:
@@ -172,6 +221,9 @@ def tradera_search(filters: dict[str, Any], sort: str = "newest") -> list[dict[s
     query = " ".join(filters.get("keywords", []) + filters.get("brands", [])) or "kläder"
     order_by={"newest":"StartDateDescending","cheapest":"PriceAscending","expensive":"PriceDescending"}.get(sort,"StartDateDescending")
     body={"searchWords":query,"mode":"Or","itemStatus":"Active","orderBy":order_by,"itemsPerPage":240,"pageNumber":1}
+    category_ids=tradera_category_ids([str(x) for x in filters.get("categories",[]) if str(x).strip()]) if filters.get("categories") else []
+    if len(category_ids)==1:
+        body["categoryId"]=int(category_ids[0])
     if filters.get("price_min") not in (None,""): body["priceMinimum"]=int(float(filters["price_min"]))
     if filters.get("price_max") not in (None,""): body["priceMaximum"]=int(float(filters["price_max"]))
     conditions=[str(x).casefold() for x in filters.get("conditions",[])]
@@ -179,27 +231,37 @@ def tradera_search(filters: dict[str, Any], sort: str = "newest") -> list[dict[s
     elif conditions and all(any(word in x for word in ("bra","begagn","second hand","gott")) for x in conditions): body["itemCondition"]="OnlySecondHand"
     try:
         with httpx.Client(timeout=15) as client:
-            res = client.post("https://api.tradera.com/v4/search/advanced", json=body, headers={"X-App-Id": app_id,"X-App-Key":app_key})
-            res.raise_for_status()
-            data = res.json()
+            if not category_ids:
+                responses=[client.post("https://api.tradera.com/v4/search/advanced",json=body,headers={"X-App-Id":app_id,"X-App-Key":app_key})]
+            else:
+                responses=[]
+                for category_id in category_ids:
+                    search_body={**body,"categoryId":int(category_id)}
+                    responses.append(client.post("https://api.tradera.com/v4/search/advanced",json=search_body,headers={"X-App-Id":app_id,"X-App-Key":app_key}))
+            rows=[]
+            for res in responses:
+                res.raise_for_status()
+                data=res.json()
+                rows.extend(data if isinstance(data,list) else data.get("items",data.get("results",[])))
     except (httpx.HTTPError, ValueError) as exc: raise RuntimeError(f"Tradera API-fel: {exc}") from exc
     # v4 returns { items: SearchItem[], errors: [...] }; the item field names
     # are id, shortDescription, buyItNowPrice, maxBid, thumbnailLink,
     # endDate, isEnded and itemUrl.
-    rows = data if isinstance(data,list) else data.get("items",data.get("results",[]))
     out=[]
+    seen=set()
     for x in rows:
         title=str(x.get("shortDescription") or x.get("title") or x.get("name") or "")
         price=x.get("buyItNowPrice") if x.get("buyItNowPrice") is not None else x.get("maxBid",x.get("price"))
         item_id=x.get("id") or x.get("itemId")
         url=x.get("itemUrl") or x.get("url") or (f"https://www.tradera.com/item/{item_id}" if item_id else "")
-        if not item_id or not url or not title: continue
+        if not item_id or not url or not title or str(item_id) in seen: continue
+        seen.add(str(item_id))
         image_links=x.get("imageLinks") or []
         image=x.get("thumbnailLink") or x.get("thumbnail") or x.get("imageUrl") or x.get("image")
         if not image and image_links: image=image_links[0].get("url") or image_links[0].get("imageUrl")
         # Tradera reports ended, not necessarily sold. Keep the requested
         # conservative state until the API confirms a completed sale.
-        out.append({"platform":"Tradera","source_id":str(item_id),"title":title,"price":float(price) if price is not None else None,"currency":"SEK","image":image,"url":url,"brand":x.get("brand"),"size":x.get("size"),"condition":x.get("condition"),"color":x.get("color"),"material":x.get("material"),"status":"unknown"})
+        out.append({"platform":"Tradera","source_id":str(item_id),"title":title,"price":float(price) if price is not None else None,"currency":"SEK","image":image,"url":url,"brand":x.get("brand"),"size":x.get("size"),"condition":x.get("condition"),"color":x.get("color"),"material":x.get("material"),"status":"unknown","_filters_applied":["categories"] if category_ids else []})
     return out
 
 
@@ -883,7 +945,7 @@ def vinted_filter_options_api(query:str="",categories:str=""):
 @app.get("/api/market-filter-options")
 def market_filter_options_api(markets:str="",query:str="",categories:str=""):
     selected={x.strip().casefold() for x in markets.split("||") if x.strip()}
-    platforms={"vinted sverige":"Vinted","plick sverige":"Plick","sellpy sverige":"Sellpy"}
+    platforms={"vinted sverige":"Vinted","plick sverige":"Plick","sellpy sverige":"Sellpy","tradera sverige":"Tradera"}
     wanted={platforms[x] for x in selected if x in platforms}
     selected_categories=[x.strip() for x in categories.split("||") if x.strip()]
     result={"categories":[],"options":{"size":[],"status":[],"color":[],"material":[],"gender":[]}}
@@ -937,6 +999,8 @@ def market_filter_options_api(markets:str="",query:str="",categories:str=""):
             for value in facets.get("metadata.demography",[]):
                 if value.casefold() not in seen:
                     result["options"]["gender"].append({"id":value,"title":value,"label":value}); seen.add(value.casefold())
+        if "Tradera" in wanted:
+            raw_categories.extend({"platform":"Tradera",**item} for item in tradera_category_tree() if item.get("leaf"))
         result["categories"]=merge_market_categories(raw_categories)
         return result
     except RuntimeError as exc:
