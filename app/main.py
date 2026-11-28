@@ -911,7 +911,7 @@ async def create_search(payload:dict[str,Any]):
     defaults=GENERAL_DEFAULTS | (json.loads(row[0]) if row else {})
     interval=max(15,min(86400,int(payload.get("interval_seconds",defaults["default_interval_seconds"]))))
     markets=payload.get("markets",["Vinted Sverige"])
-    market_to_platform={"vinted sverige":"Vinted","plick sverige":"Plick","sellpy sverige":"Sellpy","tradera sverige":"Tradera","depop uk":"Depop","depop us":"Depop","grailed":"Grailed","vestiaire collective eu":"Vestiaire Collective","ekvinta eu":"Ekvinta","unmarket eu":"Unmarket","loopi uk":"Loopi","nucha uk":"Nucha","thrift+ uk":"Thrift+"}
+    market_to_platform={"vinted sverige":"Vinted","plick sverige":"Plick","sellpy sverige":"Sellpy","tradera sverige":"Tradera","depop":"Depop","depop uk":"Depop","depop us":"Depop","grailed":"Grailed","vestiaire collective eu":"Vestiaire Collective","ekvinta eu":"Ekvinta","unmarket eu":"Unmarket","loopi uk":"Loopi","nucha uk":"Nucha","thrift+ uk":"Thrift+"}
     selected_platforms=list(dict.fromkeys(market_to_platform.get(str(m).casefold()) for m in markets if market_to_platform.get(str(m).casefold())))
     if not selected_platforms and "markets" in payload:
         raise HTTPException(400,"Välj minst en marknad")
@@ -958,7 +958,7 @@ def vinted_filter_options_api(query:str="",categories:str=""):
 @app.get("/api/market-filter-options")
 def market_filter_options_api(markets:str="",query:str="",categories:str=""):
     selected={x.strip().casefold() for x in markets.split("||") if x.strip()}
-    platforms={"vinted sverige":"Vinted","plick sverige":"Plick","sellpy sverige":"Sellpy","tradera sverige":"Tradera"}
+    platforms={"vinted sverige":"Vinted","plick sverige":"Plick","sellpy sverige":"Sellpy","tradera sverige":"Tradera","depop":"Depop"}
     wanted={platforms[x] for x in selected if x in platforms}
     selected_categories=[x.strip() for x in categories.split("||") if x.strip()]
     result={"categories":[],"options":{"size":[],"status":[],"color":[],"material":[],"gender":[]}}
@@ -1014,6 +1014,8 @@ def market_filter_options_api(markets:str="",query:str="",categories:str=""):
                     result["options"]["gender"].append({"id":value,"title":value,"label":value}); seen.add(value.casefold())
         if "Tradera" in wanted:
             raw_categories.extend({"platform":"Tradera",**item} for item in tradera_category_tree() if item.get("leaf"))
+        if "Depop" in wanted and secret_or_env("DEPOP_FEED_URL"):
+            raw_categories.extend({"platform":"Depop","title":name,"label":name} for name,_ in CATEGORY_GROUPS)
         result["categories"]=merge_market_categories(raw_categories)
         return result
     except RuntimeError as exc:
@@ -1028,6 +1030,7 @@ def status():
         elif p=="Vinted": states[p]="ready (Vinted Sverige)" if not secret_or_env("VINTED_FEED_URL") else "configured (custom feed)"
         elif p=="Plick": states[p]="ready (Plick Sverige)" if not secret_or_env("PLICK_FEED_URL") else "configured (custom feed)"
         elif p=="Sellpy": states[p]="ready (Sellpy Sverige)" if not secret_or_env("SELLPY_FEED_URL") else "configured (custom feed)"
+        elif p=="Depop": states[p]="configured (market search feed)" if secret_or_env("DEPOP_FEED_URL") else "requires an approved marketplace search API/feed"
         elif p in PLATFORM_KEYS:
             prefix=PLATFORM_KEYS[p]
             states[p]="configured (custom feed)" if secret_or_env(f"{prefix}_FEED_URL") else "requires a JSON API/feed endpoint"
