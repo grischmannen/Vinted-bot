@@ -1114,13 +1114,19 @@ def search_platform(platform: str, filters: dict[str, Any], sort: str = "newest"
 
 def matches(item: dict[str,Any], f:dict[str,Any]) -> bool:
     def norm(v): return str(v or "").casefold()
+    def brand_norm(v):
+        raw=unicodedata.normalize("NFKD",str(v or "")).casefold()
+        return "".join(ch for ch in raw if ch.isalnum())
     text=" ".join([norm(item.get(k)) for k in ("title","brand","size","condition","color","material","category","gender")])
     for k in ("keywords","brands","sizes","categories","conditions","colors","materials","genders","special_categories"):
         vals=f.get(k,[])
         if not vals: continue
         if k in item.get("_filters_applied",[]): continue
         # multi-values are OR. Each filter group combines with AND.
-        if k=="sizes":
+        if k=="brands":
+            searchable_brand=brand_norm(f"{item.get('brand') or ''} {item.get('title') or ''}")
+            matched=any(brand_norm(value) in searchable_brand for value in vals if brand_norm(value))
+        elif k=="sizes":
             listed=norm(item.get("size"))
             matched=any(norm(v) in listed or (norm(v).startswith("eu") and listed==norm(v)[2:]) for v in vals)
         else:
