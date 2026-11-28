@@ -33,6 +33,27 @@ PLICK_SIZE_OPTION_CACHE: dict[tuple[str,...],tuple[float,list[dict[str,str]]]] =
 SELLPY_FACET_CACHE: dict[str,tuple[float,dict[str,list[str]]]] = {}
 SELLPY_DEFAULTS = {"application_id":"M6WNFR0LVI","search_key":"313e09c3b00b6e2da5dbe382cd1c8f4b"}
 SELLPY_INDEXES = {"newest":"prod_marketItem_se_saleStartedAt_desc","cheapest":"prod_marketItem_se_price_asc","expensive":"prod_marketItem_se_price_desc_virtual"}
+CATEGORY_GROUPS = [
+    ("Tröjor & hoodies", ("tröja", "tröjor", "tjocktröja", "tjocktröjor", "hoodie", "hoodies", "sweatshirt", "sweatshirts", "sweater", "jumper", "kofta", "koftor", "stickat", "cardigan", "knitwear")),
+    ("Jeans & byxor", ("jeans", "byxa", "byxor", "trousers", "pants", "chinos", "leggings")),
+    ("Skjortor & blusar", ("skjorta", "skjortor", "shirt", "shirts", "blus", "blusar", "blouse", "blouses")),
+    ("T-shirts & toppar", ("t-shirt", "t-shirts", "tshirt", "tshirts", "toppar", "topp", "tops")),
+    ("Jackor & ytterkläder", ("jacka", "jackor", "jacket", "jackets", "ytterkläder", "outerwear", "kappa", "kappor", "coat", "coats", "parka", "väst", "västar")),
+    ("Klänningar", ("klänning", "klänningar", "dress", "dresses")),
+    ("Kjolar", ("kjol", "kjolar", "skirt", "skirts")),
+    ("Shorts", ("shorts", "short")),
+    ("Skor", ("skor", "sko", "shoes", "shoe", "sneakers", "sneaker", "boots", "stövlar", "stövel", "kängor", "känga", "sandaler", "sandal", "loafers", "pumps", "ballerinaskor", "tofflor")),
+    ("Väskor", ("väskor", "väska", "bags", "bag", "handväskor", "ryggsäckar", "backpacks", "plånböcker")),
+    ("Accessoarer", ("accessoarer", "accessories", "smycken", "jewelry", "klockor", "watches", "halsdukar", "hattar", "bälten", "solglasögon")),
+    ("Underkläder", ("underkläder", "underwear", "lingerie", "bh", "bh:ar", "strumpor")),
+    ("Badkläder", ("badkläder", "swimwear", "bikini", "bikinis", "baddräkt")),
+    ("Sportkläder", ("sportkläder", "sportswear", "activewear", "träningskläder", "sportkläder", "fotbollsskor")),
+    ("Hem & inredning", ("hem", "home", "inredning", "möbler", "furniture", "textilier", "homeware")),
+    ("Elektronik", ("elektronik", "electronics", "mobiltelefoner", "datorer", "hörlurar", "kameror", "spel & konsoler")),
+    ("Skönhet", ("skönhet", "beauty", "smink", "makeup", "parfym", "hudvård")),
+    ("Böcker & media", ("böcker", "books", "media", "filmer", "musik")),
+    ("Leksaker & spel", ("leksaker", "toys", "spel", "games", "samlarobjekt", "samlarobjekt")),
+]
 GENERAL_DEFAULTS = {"theme": "dark", "default_interval_seconds": 60}
 
 
@@ -93,6 +114,55 @@ def get_secret(name: str) -> str | None:
 
 
 def now(): return datetime.now(timezone.utc).isoformat()
+
+
+def normalize_category(value:str)->str:
+    raw=unicodedata.normalize("NFKD",str(value)).casefold()
+    return "".join(ch for ch in raw if ch.isalnum())
+
+
+def category_name(value:str)->str:
+    leaf=str(value or "").split(">")[-1].strip()
+    normalized=normalize_category(leaf)
+    for canonical,aliases in CATEGORY_GROUPS:
+        if any(normalize_category(alias) in normalized for alias in aliases):
+            return canonical
+    return leaf
+
+
+def category_terms(value:str)->tuple[str,...]:
+    canonical=category_name(value)
+    for group,aliases in CATEGORY_GROUPS:
+        if canonical==group:
+            return aliases
+    return (str(value or "").split(">")[-1].strip(),)
+
+
+def category_matches(selected:str,native:str)->bool:
+    selected_name=category_name(selected)
+    native_name=category_name(native)
+    if selected_name==native_name:
+        return True
+    native_leaf=normalize_category(str(native or "").split(">")[-1])
+    return any(normalize_category(term) in native_leaf for term in category_terms(selected))
+
+
+def merge_market_categories(raw_categories:list[dict[str,str]])->list[dict[str,str]]:
+    grouped:dict[str,set[str]]={}
+    for item in raw_categories:
+        title=str(item.get("title") or item.get("label") or "").strip()
+        source=str(item.get("platform") or "").strip()
+        if not title:
+            continue
+        canonical=category_name(title)
+        if canonical:
+            grouped.setdefault(canonical,set()).add(source)
+    order={name:index for index,(name,_) in enumerate(CATEGORY_GROUPS)}
+    result=[]
+    for name,sources in sorted(grouped.items(),key=lambda entry:(order.get(entry[0],len(order)),entry[0].casefold())):
+        source_labels=", ".join(source for source in ("Vinted","Plick","Sellpy") if source in sources)
+        result.append({"id":name,"value":name,"title":name,"label":f"{name} · {source_labels}" if source_labels else name})
+    return result
 
 
 def tradera_search(filters: dict[str, Any], sort: str = "newest") -> list[dict[str, Any]]:
@@ -211,8 +281,9 @@ def vinted_catalogs() -> list[dict[str,Any]]:
         for catalog in catalogs or []:
             if not isinstance(catalog,dict) or catalog.get("id") is None or not catalog.get("title"): continue
             titles=path+(str(catalog["title"]),)
-            flattened.append({"id":str(catalog["id"]),"title":str(catalog["title"]),"label":" > ".join(titles)})
-            walk_catalogs(catalog.get("catalogs"),titles)
+            children=catalog.get("catalogs") or []
+            flattened.append({"id":str(catalog["id"]),"title":str(catalog["title"]),"label":" > ".join(titles),"leaf":not bool(children)})
+            walk_catalogs(children,titles)
     walk_catalogs(data.get("catalogs",[]))
     VINTED_CATALOG_CACHE=(time.monotonic(),flattened)
     return flattened
@@ -275,7 +346,7 @@ def vinted_filter_payload(query:str="",selected_categories:list[str]|None=None) 
     def norm(value): return "".join(ch for ch in unicodedata.normalize("NFKD",str(value)).casefold() if ch.isalnum())
     category_ids=[]
     for category in selected_categories:
-        exact=[o for o in catalog_options if norm(o["label"])==norm(category) or norm(o["title"])==norm(category)]
+        exact=[o for o in catalog_options if category_matches(category,o["label"]) and o.get("leaf")]
         category_ids.extend(o["id"] for o in exact)
     context={"page":1,"per_page":96,"order":"relevance"}
     if query: context["search_text"]=query
@@ -298,13 +369,15 @@ def vinted_search(filters: dict[str,Any], sort: str = "newest") -> list[dict[str
     query=keywords
     applied=[]
     catalog_options=vinted_catalogs() if categories else []
+    selected_catalog_ids=[]
     for category in categories:
-        exact=[option for option in catalog_options if option["title"].casefold()==category.casefold() or option["label"].casefold()==category.casefold()]
-        choices=exact or [option for option in catalog_options if category.casefold() in option["title"].casefold()]
+        choices=[option for option in catalog_options if category_matches(category,option["label"]) and option.get("leaf")]
         if choices:
-            params["attribute_ids[catalog]"]=",".join(dict.fromkeys(option["id"] for option in choices))
+            selected_catalog_ids.extend(option["id"] for option in choices)
             applied.append("categories")
         else: query.append(category)
+    if selected_catalog_ids:
+        params["attribute_ids[catalog]"]=",".join(dict.fromkeys(selected_catalog_ids))
     context=dict(params)
     for group,code in (("brands","brand"),("sizes","size"),("conditions","status"),("colors","color"),("materials","material")):
         values=[str(x).strip() for x in filters.get(group,[]) if str(x).strip()]
@@ -363,8 +436,7 @@ def plick_filter_options(selected_categories:list[str]|None=None) -> dict[str,li
     def norm(value): return "".join(ch for ch in unicodedata.normalize("NFKD",str(value)).casefold() if ch.isalnum())
     category_ids=[]
     for value in selected_categories:
-        plain=norm(str(value).split(">")[-1])
-        category_ids.extend(opt["id"] for opt in result["categories"] if plain and (norm(opt["title"])==plain or plain in norm(opt["title"]) or norm(opt["title"]) in plain))
+        category_ids.extend(opt["id"] for opt in result["categories"] if category_matches(value,opt["title"]))
     category_ids=tuple(dict.fromkeys(category_ids))
     if not category_ids:
         return result
@@ -409,7 +481,7 @@ def plick_search(filters:dict[str,Any],sort:str="newest") -> list[dict[str,Any]]
             mapped_count=0
             for value in values:
                 plain=norm(value.split(">")[-1])
-                matches=[opt for opt in options[source_key] if norm(opt["title"])==plain or (key=="categories" and plain and (plain in norm(opt["title"]) or norm(opt["title"]) in plain))]
+                matches=[opt for opt in options[source_key] if (category_matches(value,opt["title"]) if key=="categories" else norm(opt["title"])==plain)]
                 if key=="sizes" and plain.startswith("eu"):
                     size_num=plain[2:]
                     matches=[opt for opt in options[source_key] if norm(opt["title"])==size_num]
@@ -528,6 +600,16 @@ def sellpy_search(filters:dict[str,Any],sort:str="newest")->list[dict[str,Any]]:
         if mapped:
             facet_filters.append([f"{field}:{value}" for value in dict.fromkeys(mapped)])
             if matched_count==len(values): applied.append(group)
+    categories=[str(x).strip() for x in filters.get("categories",[]) if str(x).strip()]
+    mapped_categories=[]
+    category_match_counts=[]
+    for category in categories:
+        matches=[value for value in facets.get("categories.lvl3",[]) if category_matches(category,value)]
+        category_match_counts.append(bool(matches))
+        mapped_categories.extend(matches)
+    if mapped_categories:
+        facet_filters.append([f"categories.lvl3:{value}" for value in dict.fromkeys(mapped_categories)])
+        if all(category_match_counts): applied.append("categories")
     unmapped_brands=[str(value).strip() for value in filters.get("brands",[]) if str(value).strip() and not any(norm(option)==norm(value) for option in facets.get("metadata.brand",[]))]
     query_terms=keywords+unmapped_brands
     if query_terms:
@@ -543,14 +625,6 @@ def sellpy_search(filters:dict[str,Any],sort:str="newest")->list[dict[str,Any]]:
     if mapped_sizes:
         facet_filters.append([f"metadata.size:{value}" for value in dict.fromkeys(mapped_sizes)])
         if all(any(norm(sellpy_size_label(code))==norm(size) or (size.casefold().startswith("w") and code.startswith("PANTS-INCH-") and norm(sellpy_size_label(code))==norm(size.removeprefix("W"))) or (size.casefold().startswith("eu") and sellpy_size_label(code).casefold()==size.casefold()) for code in mapped_sizes) for size in sizes): applied.append("sizes")
-    categories=[str(x).strip() for x in filters.get("categories",[]) if str(x).strip()]
-    mapped_categories=[]
-    for category in categories:
-        plain=category.split(">")[-1].strip()
-        mapped_categories.extend(value for value in facets.get("categories.lvl3",[]) if norm(plain) in norm(value.split(">")[-1]))
-    if mapped_categories:
-        facet_filters.append([f"categories.lvl3:{value}" for value in dict.fromkeys(mapped_categories)])
-        if all(any(norm(category.split(">")[-1].strip()) in norm(value.split(">")[-1]) for value in mapped_categories) for category in categories): applied.append("categories")
     if facet_filters: body["facetFilters"]=facet_filters
     numeric=[]
     if filters.get("price_min") not in (None,""): numeric.append(f"pricing.amount >= {float(filters['price_min'])}")
@@ -744,6 +818,15 @@ def home(request:Request):
 def list_searches():
     with db() as c:return [dict(r) for r in c.execute("SELECT * FROM searches ORDER BY id")]
 
+@app.delete("/api/searches/{sid}")
+def delete_search(sid:int):
+    with db() as c:
+        exists=c.execute("SELECT 1 FROM searches WHERE id=?",(sid,)).fetchone()
+        if not exists: raise HTTPException(404,"Bevakningen hittades inte")
+        c.execute("DELETE FROM items WHERE search_id=?",(sid,))
+        c.execute("DELETE FROM searches WHERE id=?",(sid,))
+    return {"ok":True}
+
 @app.post("/api/searches")
 async def create_search(payload:dict[str,Any]):
     name=payload.get("name","Ny bevakning").strip()[:80]
@@ -804,6 +887,7 @@ def market_filter_options_api(markets:str="",query:str="",categories:str=""):
     wanted={platforms[x] for x in selected if x in platforms}
     selected_categories=[x.strip() for x in categories.split("||") if x.strip()]
     result={"categories":[],"options":{"size":[],"status":[],"color":[],"material":[],"gender":[]}}
+    raw_categories=[]
     def add(group,items):
         seen={str(x.get("label") or x.get("title") or "").casefold() for x in result[group]}
         for item in items:
@@ -814,7 +898,7 @@ def market_filter_options_api(markets:str="",query:str="",categories:str=""):
     try:
         if "Vinted" in wanted:
             v=vinted_filter_payload(query[:160],selected_categories)
-            add("categories",v.get("categories",[]))
+            raw_categories.extend({"platform":"Vinted",**item} for item in v.get("categories",[]) if item.get("leaf"))
             for code,target in (("size","size"),("status","status"),("color","color"),("material","material")):
                 add_option= v.get("options",{}).get(code,[])
                 seen={x["label"].casefold() for x in result["options"][target]}
@@ -825,7 +909,7 @@ def market_filter_options_api(markets:str="",query:str="",categories:str=""):
                         seen.add(label.casefold())
         if "Plick" in wanted:
             p=plick_filter_options(selected_categories)
-            add("categories",p.get("categories",[]))
+            raw_categories.extend({"platform":"Plick",**item} for item in p.get("categories",[]))
             for p_group,target in (("sizes","size"),("genders","gender")):
                 seen={x["label"].casefold() for x in result["options"][target]}
                 for item in p.get(p_group,[]):
@@ -834,7 +918,7 @@ def market_filter_options_api(markets:str="",query:str="",categories:str=""):
                         result["options"][target].append(item); seen.add(label.casefold())
         if "Sellpy" in wanted:
             facets=sellpy_facet_options(query[:160])
-            add("categories",[{"id":x,"title":x.split(">")[-1].strip(),"label":x} for x in facets.get("categories.lvl3",[])])
+            raw_categories.extend({"platform":"Sellpy","id":x,"title":x.split(">")[-1].strip(),"label":x} for x in facets.get("categories.lvl3",[]))
             def decode_size(value):
                 label=sellpy_size_label(value)
                 if value.startswith(("WMN-EU-","MEN-EU-","KID-EU-","SHOES-EU-")): return label
@@ -853,6 +937,7 @@ def market_filter_options_api(markets:str="",query:str="",categories:str=""):
             for value in facets.get("metadata.demography",[]):
                 if value.casefold() not in seen:
                     result["options"]["gender"].append({"id":value,"title":value,"label":value}); seen.add(value.casefold())
+        result["categories"]=merge_market_categories(raw_categories)
         return result
     except RuntimeError as exc:
         raise HTTPException(502,str(exc)) from exc
