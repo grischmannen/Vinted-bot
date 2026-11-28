@@ -1,0 +1,17 @@
+services:
+  market-search:
+    build: .
+    container_name: market-search
+    ports:
+      - "8000:8000"
+    environment:
+      DATABASE_PATH: /data/market-search.db
+      TRADERA_APP_ID: ${TRADERA_APP_ID:-}
+      TRADERA_APP_KEY: ${TRADERA_APP_KEY:-}
+      APP_ENCRYPTION_KEY: ${APP_ENCRYPTION_KEY:-}
+      POLL_INTERVAL_SECONDS: ${POLL_INTERVAL_SECONDS:-60}
+    volumes:
+      - market_data:/data
+    restart: unless-stopped
+volumes:
+  market_data:

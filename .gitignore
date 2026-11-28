@@ -1,0 +1,5 @@
+.env
+.app-encryption-key
+__pycache__/
+*.py[cod]
+*.db
