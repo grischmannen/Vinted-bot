@@ -1,8 +1,6 @@
 import asyncio
-import hashlib
 import json
 import os
-import secrets
 import smtplib
 import sqlite3
 import time
@@ -1486,12 +1484,10 @@ async def refresh_search(search_id:int,suppress_email:bool=False):
 def email_config():
     with db() as c:
         row=c.execute("SELECT value FROM settings WHERE key='email'").fetchone()
-        verified=c.execute("SELECT value FROM settings WHERE key='email_verified' ").fetchone()
     if row:
         try: config=json.loads(fernet().decrypt(row[0].encode()).decode())
         except (InvalidToken,ValueError): config={}
     else: config={}
-    config["verified"]=bool(verified and verified[0]==config.get("recipient","").casefold())
     config["password_configured"]=bool(get_secret("SMTP_PASSWORD"))
     return config
 
@@ -1518,7 +1514,7 @@ def send_email(recipient:str,subject:str,body:str):
 
 def dispatch_email_outbox(search_id:int):
     conf=email_config()
-    if not conf.get("verified") or not conf.get("recipient"): return
+    if not conf.get("recipient") or not conf.get("sender") or not conf.get("password_configured"): return
     with db() as c:
         search=c.execute("SELECT name,email_notifications_enabled FROM searches WHERE id=?",(search_id,)).fetchone()
         if not search or not search["email_notifications_enabled"]: return
@@ -1774,11 +1770,10 @@ def save_email_settings(payload:dict[str,Any]):
     if sender and ("@" not in sender or "." not in sender.rsplit("@",1)[-1]):
         raise HTTPException(400,"Ange en giltig Gmail-adress som avsändare.")
     config={"recipient":recipient,"smtp_host":"smtp.gmail.com","smtp_port":465,"smtp_username":sender,"sender":sender,"security":"ssl"}
-    previous=email_config().get("recipient","").casefold()
     with db() as c:
         encrypted_config=fernet().encrypt(json.dumps(config).encode()).decode()
         c.execute("INSERT INTO settings(key,value) VALUES('email',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",(encrypted_config,))
-        if previous!=recipient.casefold(): c.execute("DELETE FROM settings WHERE key='email_verified'")
+        c.execute("DELETE FROM settings WHERE key IN ('email_verified','email_verification_hash','email_verification_expires')")
         secret=str(payload.get("smtp_password","")).strip()
         if secret:
             encrypted=fernet().encrypt(secret.encode()).decode()
@@ -1786,38 +1781,16 @@ def save_email_settings(payload:dict[str,Any]):
     return read_settings()
 
 
-@app.post("/api/settings/email/verify")
-def send_email_verification(request:Request):
+@app.post("/api/settings/email/test")
+def send_email_test():
     config=email_config()
-    if not config.get("recipient"): raise HTTPException(400,"Spara din e-postadress först.")
-    if not config.get("sender") or not config.get("password_configured"):
-        raise HTTPException(400,"Spara Gmail-adressen och dess applösenord först. Googles vanliga kontolösenord fungerar normalt inte för SMTP.")
-    token=secrets.token_urlsafe(32)
-    digest=hashlib.sha256(token.encode()).hexdigest()
-    expires=time.time()+24*60*60
-    with db() as c:
-        c.execute("INSERT INTO settings(key,value) VALUES('email_verification_hash',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",(digest,))
-        c.execute("INSERT INTO settings(key,value) VALUES('email_verification_expires',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",(str(expires),))
-    link=str(request.base_url).rstrip("/")+"/api/settings/email/confirm?token="+token
-    try: send_email(config["recipient"],"Bekräfta e-postaviseringar",f"Klicka på länken för att bekräfta din adress:\n\n{link}\n\nLänken gäller i 24 timmar.")
-    except Exception as exc: raise HTTPException(502,f"Kunde inte skicka mejlet: {str(exc)[:250]}")
-    return {"ok":True,"message":"Verifieringslänk skickad. Kolla även skräpposten."}
-
-
-@app.get("/api/settings/email/confirm",response_class=HTMLResponse)
-def confirm_email(token:str=""):
-    digest=hashlib.sha256(token.encode()).hexdigest()
-    with db() as c:
-        saved=c.execute("SELECT value FROM settings WHERE key='email_verification_hash'").fetchone()
-        expiry=c.execute("SELECT value FROM settings WHERE key='email_verification_expires'").fetchone()
-        config=c.execute("SELECT value FROM settings WHERE key='email'").fetchone()
-        if not saved or not expiry or not config or not secrets.compare_digest(saved[0],digest) or float(expiry[0])<time.time():
-            return HTMLResponse("<h1>Länken är ogiltig eller har gått ut</h1><p>Skicka en ny verifieringslänk från Inställningar.</p>",status_code=400)
-        try: recipient=json.loads(fernet().decrypt(config[0].encode()).decode()).get("recipient","").casefold()
-        except (InvalidToken,ValueError): return HTMLResponse("<h1>Inställningarna kunde inte läsas</h1>",status_code=500)
-        c.execute("INSERT INTO settings(key,value) VALUES('email_verified',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",(recipient,))
-        c.execute("DELETE FROM settings WHERE key IN ('email_verification_hash','email_verification_expires')")
-    return HTMLResponse("<h1>E-postadressen är verifierad</h1><p>Du kan stänga den här sidan och gå tillbaka till Market search.</p>")
+    if not config.get("recipient") or not config.get("sender") or not config.get("password_configured"):
+        raise HTTPException(400,"Spara mottagaradress, Gmail-adress och Gmail-applösenord först.")
+    try:
+        send_email(config["recipient"],"Testmejl från Market search","Det här testmejlet visar att Market search kan skicka till den här adressen. Du behöver inte klicka på någon länk.")
+    except Exception as exc:
+        raise HTTPException(502,f"Testmejlet kunde inte skickas: {str(exc)[:250]}")
+    return {"ok":True,"message":"Testmejlet skickades. Kontrollera inkorgen och skräpposten; ingen länk behöver öppnas."}
 
 
 @app.put("/api/settings/general")
