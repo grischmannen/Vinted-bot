@@ -1798,7 +1798,11 @@ def search_platform(platform: str, filters: dict[str, Any], sort: str = "newest"
         return grailed_search(filters,sort)
     if platform=="Vinted":
         if secret_or_env("VINTED_FEED_URL"): return json_feed_search(platform,filters)
-        if vinted_manual_credentials_configured(): return vinted_search(filters,sort)
+        if vinted_manual_credentials_configured():
+            try: return vinted_search(filters,sort)
+            except RuntimeError:
+                if vinted_apish_key(): return vinted_apish_search(filters,sort)
+                raise
         if vinted_apish_key(): return vinted_apish_search(filters,sort)
         return vinted_search(filters,sort)
     if platform=="Plick":
@@ -2139,6 +2143,11 @@ def vinted_filter_options_api(query:str="",categories:str="",user=Depends(requir
     try:
         selected=[x.strip() for x in categories.split("||") if x.strip()]
         if vinted_apish_key() and not vinted_manual_credentials_configured(): return vinted_apish_filter_payload()
+        if vinted_manual_credentials_configured():
+            try: return vinted_filter_payload(query[:160],selected)
+            except RuntimeError:
+                if vinted_apish_key(): return vinted_apish_filter_payload()
+                raise
         return vinted_filter_payload(query[:160],selected)
     except RuntimeError as exc:
         raise HTTPException(502,str(exc)) from exc
@@ -2162,7 +2171,13 @@ def market_filter_options_api(markets:str="",query:str="",categories:str="",user
                 seen.add(label.casefold())
     try:
         if "Vinted" in wanted:
-            v=vinted_apish_filter_payload() if vinted_apish_key() and not vinted_manual_credentials_configured() else vinted_filter_payload(query[:160],selected_categories)
+            if vinted_manual_credentials_configured():
+                try: v=vinted_filter_payload(query[:160],selected_categories)
+                except RuntimeError:
+                    if not vinted_apish_key(): raise
+                    v=vinted_apish_filter_payload()
+            else:
+                v=vinted_apish_filter_payload() if vinted_apish_key() else vinted_filter_payload(query[:160],selected_categories)
             raw_categories.extend({"platform":"Vinted",**item} for item in v.get("categories",[]) if item.get("leaf"))
             for code,target in (("size","size"),("status","status"),("color","color"),("material","material")):
                 add_option= v.get("options",{}).get(code,[])
