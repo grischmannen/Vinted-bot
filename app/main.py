@@ -2,6 +2,7 @@ import asyncio
 import hashlib
 import hmac
 import json
+import math
 import os
 import secrets
 import smtplib
@@ -1930,9 +1931,33 @@ def matches(item: dict[str,Any], f:dict[str,Any]) -> bool:
     return True
 
 
-def record_items(search_id:int,items:list[dict[str,Any]],queue_email:bool=True):
+def stored_item_matches_limits(item:dict[str,Any],filters:dict[str,Any]) -> bool:
+    """Recheck persisted rows against exclusions and price bounds before display."""
+    text=" ".join(str(item.get(key) or "").casefold() for key in ("title","brand","size","condition","color","material"))
+    excluded=[str(value or "").casefold().strip() for value in filters.get("exclude_keywords",[]) if str(value or "").strip()]
+    if any(value in text for value in excluded): return False
+    has_price_bound=filters.get("price_min") not in (None,"") or filters.get("price_max") not in (None,"")
+    if has_price_bound:
+        try:
+            price=float(item["price"]) if item.get("price") is not None else None
+            if price is None or not math.isfinite(price): return False
+            if filters.get("price_min") not in (None,"") and price<float(filters["price_min"]): return False
+            if filters.get("price_max") not in (None,"") and price>float(filters["price_max"]): return False
+        except (KeyError,TypeError,ValueError): return False
+    return True
+
+
+def record_items(search_id:int,items:list[dict[str,Any]],queue_email:bool=True,expected_filters:dict[str,Any]|None=None,expected_platforms:list[str]|None=None):
     if not items:return
     with db() as c:
+        if expected_filters is not None:
+            if USE_POSTGRES:
+                current=c.execute("SELECT filters,platforms FROM searches WHERE id=? FOR UPDATE",(search_id,)).fetchone()
+            else:
+                c.execute("BEGIN IMMEDIATE")
+                current=c.execute("SELECT filters,platforms FROM searches WHERE id=?",(search_id,)).fetchone()
+            if not current or json.loads(current["filters"])!=expected_filters or (expected_platforms is not None and json.loads(current["platforms"])!=expected_platforms):
+                return
         stamp=now()
         enabled=False
         if queue_email:
@@ -1972,7 +1997,7 @@ async def refresh_search_group(searches:list[dict[str,Any]],suppress_email:bool=
                     matching.append(item)
             for search in searches:
                 first_fetch=not float(search.get("last_poll") or 0)
-                record_items(search["id"],matching,not (suppress_email or first_fetch))
+                record_items(search["id"],matching,not (suppress_email or first_fetch),expected_filters=filters,expected_platforms=json.loads(first["platforms"]))
             with db() as c: c.execute("INSERT INTO connector_status VALUES(?,?,?,?) ON CONFLICT(platform) DO UPDATE SET state=excluded.state,message=excluded.message,checked_at=excluded.checked_at",(platform,"connected" if results else "no_results","Anslutningen svarade utan fel.",now()))
         except RuntimeError as exc:
             log_api_metric(f"https://{platform.casefold()}.connector/search",(time.perf_counter()-started)*1000,None,error_type="connector_error",metric_kind="connector")
@@ -2230,12 +2255,22 @@ async def edit_search(sid:int,payload:dict[str,Any],user=Depends(require_user)):
 def search_items(sid:int, sort:str|None=None,limit:int=40,offset:int=0,since:str|None=None,user=Depends(require_user)):
     with db() as c:
         s=owner_search(sid,user["id"])
+        filters=json.loads(s["filters"] or "{}")
         order={"newest":"first_seen DESC,id DESC","cheapest":"price ASC,id ASC","expensive":"price DESC,id DESC"}.get(sort or s["sort"],"first_seen DESC,id DESC")
         server_time=now()
+        candidates=c.execute("SELECT * FROM items WHERE search_id=? AND status!='sold'",(sid,)).fetchall()
+        invalid=[dict(row) for row in candidates if not stored_item_matches_limits(dict(row),filters)]
+        if invalid:
+            ids=[row["id"] for row in invalid]
+            placeholders=",".join("?" for _ in ids)
+            c.execute(f"DELETE FROM email_outbox WHERE item_id IN ({placeholders})",ids)
+            c.execute(f"DELETE FROM items WHERE id IN ({placeholders})",ids)
         if since:
             # Include sold rows in deltas so browsers can evict cached listings.
             rows=c.execute(f"SELECT * FROM items WHERE search_id=? AND last_seen>=? ORDER BY {order} LIMIT 2001",(sid,since)).fetchall()
-            return {"items":[dict(r) for r in rows[:2000]],"truncated":len(rows)>2000,"server_time":server_time}
+            tombstones=[{**row,"status":"filtered"} for row in invalid]
+            items=tombstones+[dict(row) for row in rows[:2000]]
+            return {"items":items,"truncated":len(rows)>2000 or len(items)>2000,"server_time":server_time}
         limit=max(1,min(100,int(limit)))
         offset=max(0,int(offset))
         rows=c.execute(f"SELECT * FROM items WHERE search_id=? AND status!='sold' ORDER BY {order} LIMIT ? OFFSET ?",(sid,limit+1,offset)).fetchall()
