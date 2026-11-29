@@ -14,6 +14,7 @@ from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs
 
 import httpx
 import psycopg
@@ -1850,17 +1851,35 @@ app.mount("/static",StaticFiles(directory=ROOT/"static"),name="static")
 templates=Jinja2Templates(directory=ROOT/"templates")
 
 @app.post("/api/auth/login")
-def login(payload:dict[str,Any],response:Response):
+async def login(request:Request,response:Response):
+    form_submission="application/x-www-form-urlencoded" in request.headers.get("content-type","")
+    try:
+        if form_submission:
+            fields=parse_qs((await request.body()).decode("utf-8",errors="replace"))
+            payload={key:values[-1] for key,values in fields.items() if values}
+        else:
+            payload=await request.json()
+        if not isinstance(payload,dict): payload={}
+    except (UnicodeDecodeError,ValueError):
+        payload={}
     code=str(payload.get("code", "")).strip()
-    if not code or len(code)>300: raise HTTPException(401,"Koden är felaktig eller kontot är avstängt.")
+    if not code or len(code)>300:
+        if form_submission:
+            response.status_code=303; response.headers["Location"]="/?login=failed"; return response
+        raise HTTPException(401,"Koden är felaktig eller kontot är avstängt.")
     with db() as c:
         user=c.execute("SELECT id,is_active FROM app_users WHERE code_hash=?",(code_digest(code),)).fetchone()
-        if not user or not user["is_active"]: raise HTTPException(401,"Koden är felaktig eller kontot är avstängt.")
+        if not user or not user["is_active"]:
+            if form_submission:
+                response.status_code=303; response.headers["Location"]="/?login=failed"; return response
+            raise HTTPException(401,"Koden är felaktig eller kontot är avstängt.")
         token=secrets.token_urlsafe(32)
         expires=datetime.now(timezone.utc)+timedelta(days=30)
         c.execute("INSERT INTO user_sessions(token_hash,user_id,expires_at,created_at) VALUES(?,?,?,?)",
             (session_digest(token),user["id"],expires.isoformat(),now()))
     response.set_cookie("market_session",token,max_age=30*86400,httponly=True,secure=login_cookie_secure(),samesite="lax",path="/")
+    if form_submission:
+        response.status_code=303; response.headers["Location"]="/"; return response
     return {"ok":True}
 
 
