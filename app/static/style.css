@@ -41,3 +41,28 @@
   .sortbar select { width: 100%; }
   .checks { grid-template-columns: minmax(0, 1fr); }
 }
+
+dialog#tutorial-dialog {
+  width: min(560px, calc(100vw - 32px));
+  max-height: min(85dvh, 760px);
+  overflow-y: auto;
+  padding: 0;
+  color: var(--text);
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  box-shadow: 0 18px 60px #0009;
+}
+dialog#tutorial-dialog::backdrop { background: #000a; }
+.tutorial-content { position: relative; padding: 24px; }
+.tutorial-content h2 { margin-top: 0; padding-right: 44px; }
+.tutorial-content h3 { margin: 20px 0 6px; }
+.tutorial-content p { line-height: 1.55; }
+#tutorial-close { position: absolute; top: 14px; right: 14px; min-width: 44px; font-size: 24px; }
+.tutorial-note { padding: 12px; border-left: 3px solid var(--accent); background: #20202066; }
+#tutorial-done { width: 100%; margin-top: 8px; }
+#tutorial-open { margin-bottom: 18px; }
+@media (max-width: 680px) {
+  .tutorial-content { padding: 20px; }
+  dialog#tutorial-dialog { max-height: 90dvh; }
+}
