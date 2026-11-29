@@ -1999,7 +1999,7 @@ async def refresh_search_group(searches:list[dict[str,Any]],suppress_email:bool=
                 first_fetch=not float(search.get("last_poll") or 0)
                 record_items(search["id"],matching,not (suppress_email or first_fetch),expected_filters=filters,expected_platforms=json.loads(first["platforms"]))
             with db() as c: c.execute("INSERT INTO connector_status VALUES(?,?,?,?) ON CONFLICT(platform) DO UPDATE SET state=excluded.state,message=excluded.message,checked_at=excluded.checked_at",(platform,"connected" if results else "no_results","Anslutningen svarade utan fel.",now()))
-        except RuntimeError as exc:
+        except Exception as exc:
             log_api_metric(f"https://{platform.casefold()}.connector/search",(time.perf_counter()-started)*1000,None,error_type="connector_error",metric_kind="connector")
             print("connector:",exc)
             with db() as c: c.execute("INSERT INTO connector_status VALUES(?,?,?,?) ON CONFLICT(platform) DO UPDATE SET state=excluded.state,message=excluded.message,checked_at=excluded.checked_at",(platform,"error",str(exc)[:500],now()))
