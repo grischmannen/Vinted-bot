@@ -28,6 +28,7 @@
   #admin-panel > section { padding: 14px; margin: 14px 0; }
   #users-list, #api-status-table, .settings-content { max-width: 100%; overflow-x: auto; }
   #users-list table, #api-status-table table { width: max-content; min-width: 100%; }
+.api-error-detail { max-width: 520px; white-space: normal; color: #ffaaa0; margin-top: 6px; }
   input, select, button { min-height: 44px; max-width: 100%; }
   .chip, .delete-search, .edit-search { min-height: 36px; }
   .checks { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }

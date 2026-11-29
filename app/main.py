@@ -2105,6 +2105,7 @@ def admin_api_status(user=Depends(require_admin)):
             rpm=c.execute("SELECT COUNT(*) AS n FROM api_request_metrics WHERE platform=? AND metric_kind='http' AND checked_at>=?",(platform,minute_ago)).fetchone()["n"]
             latest=c.execute("SELECT duration_ms,status_code,error_type,limit_value,remaining_value,retry_after,checked_at,endpoint FROM api_request_metrics WHERE platform=? AND metric_kind='connector' ORDER BY id DESC LIMIT 1",(platform,)).fetchone()
             latest_request=c.execute("SELECT duration_ms,status_code,error_type,limit_value,remaining_value,retry_after,checked_at,endpoint FROM api_request_metrics WHERE platform=? AND metric_kind='http' ORDER BY id DESC LIMIT 1",(platform,)).fetchone()
+            connector_status=c.execute("SELECT state,message,checked_at FROM connector_status WHERE platform=?",(platform,)).fetchone()
             limit=c.execute("SELECT requests_per_minute,requests_per_day,slow_threshold_ms FROM api_limits WHERE platform=?",(platform,)).fetchone()
             rpm_limit=limit["requests_per_minute"] if limit else None
             day_limit=limit["requests_per_day"] if limit else None
@@ -2120,7 +2121,10 @@ def admin_api_status(user=Depends(require_admin)):
                 "requests_per_minute_limit":rpm_limit,"requests_per_day_limit":day_limit,
                 "rpm_exceeded":bool(rpm_limit and rpm>rpm_limit),"daily_exceeded":bool(day_limit and total>day_limit),
                 "average_ms_24h":round(float(stats["avg_ms"] or 0),1),"errors_24h":errors,"rate_limit_errors_24h":limit_errors,
-                "slow_threshold_ms":slow,"last":dict(latest) if latest else None,"last_request":dict(latest_request) if latest_request else None})
+                "slow_threshold_ms":slow,"last":dict(latest) if latest else None,"last_request":dict(latest_request) if latest_request else None,
+                "connector_state":connector_status["state"] if connector_status else None,
+                "connector_message":connector_status["message"] if connector_status and connector_status["state"]=="error" else None,
+                "connector_checked_at":connector_status["checked_at"] if connector_status else None})
     return {"providers":results}
 
 
