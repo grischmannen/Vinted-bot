@@ -593,6 +593,15 @@ def sek_rate(currency: str) -> float:
         raise RuntimeError(f"Valutakurs {currency}->SEK kunde inte hämtas; annonspriset visas inte felaktigt som kronor.") from exc
 
 
+def vinted_manual_credentials() -> tuple[str | None,str | None]:
+    return secret_or_env("VINTED_ACCESS_TOKEN_WEB"),secret_or_env("VINTED_ANON_ID")
+
+
+def vinted_manual_credentials_configured() -> bool:
+    token,anon=vinted_manual_credentials()
+    return bool(token and anon)
+
+
 def vinted_session():
     global VINTED_SESSION
     if VINTED_SESSION is None:
@@ -621,8 +630,11 @@ def vinted_headers_and_cookies(client) -> tuple[dict[str,str],dict[str,str]]:
         if jar is not None:
             try: cookies.update(jar.get_dict())
             except Exception: continue
-    token=cookies.get("access_token_web")
-    anon=cookies.get("anon_id")
+    manual_token,manual_anon=vinted_manual_credentials()
+    token=cookies.get("access_token_web") or manual_token
+    anon=cookies.get("anon_id") or manual_anon
+    if token: cookies["access_token_web"]=token
+    if anon: cookies["anon_id"]=anon
     missing=[name for name,value in (("access_token_web",token),("anon_id",anon)) if not value]
     bootstrap_status=getattr(client,"_marketsearch_catalog_bootstrap_status",None)
     if missing and not getattr(client,"_marketsearch_catalog_bootstrap_attempted",False):
@@ -641,8 +653,10 @@ def vinted_headers_and_cookies(client) -> tuple[dict[str,str],dict[str,str]]:
                 if jar is not None:
                     try: cookies.update(jar.get_dict())
                     except Exception: continue
-            token=cookies.get("access_token_web")
-            anon=cookies.get("anon_id")
+            token=cookies.get("access_token_web") or manual_token
+            anon=cookies.get("anon_id") or manual_anon
+            if token: cookies["access_token_web"]=token
+            if anon: cookies["anon_id"]=anon
             missing=[name for name,value in (("access_token_web",token),("anon_id",anon)) if not value]
         except Exception as exc:
             setattr(client,"_marketsearch_catalog_bootstrap_status",type(exc).__name__)
@@ -1784,6 +1798,7 @@ def search_platform(platform: str, filters: dict[str, Any], sort: str = "newest"
         return grailed_search(filters,sort)
     if platform=="Vinted":
         if secret_or_env("VINTED_FEED_URL"): return json_feed_search(platform,filters)
+        if vinted_manual_credentials_configured(): return vinted_search(filters,sort)
         if vinted_apish_key(): return vinted_apish_search(filters,sort)
         return vinted_search(filters,sort)
     if platform=="Plick":
@@ -2123,7 +2138,7 @@ async def refresh(sid:int,user=Depends(require_user)):
 def vinted_filter_options_api(query:str="",categories:str="",user=Depends(require_user)):
     try:
         selected=[x.strip() for x in categories.split("||") if x.strip()]
-        if vinted_apish_key(): return vinted_apish_filter_payload()
+        if vinted_apish_key() and not vinted_manual_credentials_configured(): return vinted_apish_filter_payload()
         return vinted_filter_payload(query[:160],selected)
     except RuntimeError as exc:
         raise HTTPException(502,str(exc)) from exc
@@ -2147,7 +2162,7 @@ def market_filter_options_api(markets:str="",query:str="",categories:str="",user
                 seen.add(label.casefold())
     try:
         if "Vinted" in wanted:
-            v=vinted_apish_filter_payload() if vinted_apish_key() else vinted_filter_payload(query[:160],selected_categories)
+            v=vinted_apish_filter_payload() if vinted_apish_key() and not vinted_manual_credentials_configured() else vinted_filter_payload(query[:160],selected_categories)
             raw_categories.extend({"platform":"Vinted",**item} for item in v.get("categories",[]) if item.get("leaf"))
             for code,target in (("size","size"),("status","status"),("color","color"),("material","material")):
                 add_option= v.get("options",{}).get(code,[])
@@ -2212,7 +2227,7 @@ def status(user=Depends(require_user)):
     states={}
     for p in PLATFORMS:
         if p=="Tradera": states[p]="configured" if configured else "requires developer credentials"
-        elif p=="Vinted": states[p]="configured (custom feed)" if secret_or_env("VINTED_FEED_URL") else "connected via API.SH" if vinted_apish_key() else "direct Vinted session (Render may be blocked; API.SH key recommended)"
+        elif p=="Vinted": states[p]="configured (custom feed)" if secret_or_env("VINTED_FEED_URL") else "configured (manual Vinted session)" if vinted_manual_credentials_configured() else "connected via API.SH" if vinted_apish_key() else "direct Vinted session (Render may be blocked; API.SH key recommended)"
         elif p=="Plick": states[p]="ready (Plick Sverige)" if not secret_or_env("PLICK_FEED_URL") else "configured (custom feed)"
         elif p=="Sellpy": states[p]="ready (Sellpy Sverige)" if not secret_or_env("SELLPY_FEED_URL") else "configured (custom feed)"
         elif p=="Depop": states[p]="configured (authorized JSON feed)" if secret_or_env("DEPOP_FEED_URL") else "connected via API.SH" if secret_or_env("DEPOP_API_KEY") else "requires API.SH API key or a Depop-approved JSON search feed (direct endpoint returns HTTP 403)"
@@ -2448,7 +2463,7 @@ def save_general(payload: dict[str, Any],user=Depends(require_admin)):
 
 @app.put("/api/settings/keys")
 def save_api_keys(payload: dict[str, Any],user=Depends(require_admin)):
-    allowed = {"TRADERA_APP_ID", "TRADERA_APP_KEY", "SELLPY_ALGOLIA_APP_ID", "SELLPY_ALGOLIA_SEARCH_KEY", "GRAILED_ALGOLIA_APP_ID", "GRAILED_ALGOLIA_SEARCH_KEY"} | {f"{prefix}_{suffix}" for prefix in PLATFORM_KEYS.values() for suffix in ("API_KEY","FEED_URL")}
+    allowed = {"TRADERA_APP_ID", "TRADERA_APP_KEY", "SELLPY_ALGOLIA_APP_ID", "SELLPY_ALGOLIA_SEARCH_KEY", "GRAILED_ALGOLIA_APP_ID", "GRAILED_ALGOLIA_SEARCH_KEY", "VINTED_ACCESS_TOKEN_WEB", "VINTED_ANON_ID"} | {f"{prefix}_{suffix}" for prefix in PLATFORM_KEYS.values() for suffix in ("API_KEY","FEED_URL")}
     cipher = fernet()
     with db() as c:
         for name in allowed:
@@ -2463,7 +2478,7 @@ def save_api_keys(payload: dict[str, Any],user=Depends(require_admin)):
 
 @app.delete("/api/settings/keys/{name}")
 def delete_api_key(name: str,user=Depends(require_admin)):
-    allowed = {"TRADERA_APP_ID", "TRADERA_APP_KEY", "SELLPY_ALGOLIA_APP_ID", "SELLPY_ALGOLIA_SEARCH_KEY", "GRAILED_ALGOLIA_APP_ID", "GRAILED_ALGOLIA_SEARCH_KEY"} | {f"{prefix}_{suffix}" for prefix in PLATFORM_KEYS.values() for suffix in ("API_KEY","FEED_URL")}
+    allowed = {"TRADERA_APP_ID", "TRADERA_APP_KEY", "SELLPY_ALGOLIA_APP_ID", "SELLPY_ALGOLIA_SEARCH_KEY", "GRAILED_ALGOLIA_APP_ID", "GRAILED_ALGOLIA_SEARCH_KEY", "VINTED_ACCESS_TOKEN_WEB", "VINTED_ANON_ID"} | {f"{prefix}_{suffix}" for prefix in PLATFORM_KEYS.values() for suffix in ("API_KEY","FEED_URL")}
     if name not in allowed:
         raise HTTPException(404, "Nyckeln hittades inte")
     with db() as c:
