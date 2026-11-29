@@ -312,7 +312,10 @@ def api_platform_for_url(url) -> str|None:
     if host=="api.tradera.com": return "Tradera"
     if host=="api.vinted.se": return "Vinted"
     if host.endswith("plick.se"): return "Plick"
-    if host=="api.api.sh": return "Depop"
+    if host=="api.api.sh":
+        if path.startswith("/vinted/"): return "Vinted"
+        if path.startswith("/depop/"): return "Depop"
+        return "API.SH"
     if host.endswith("ekvinta.com"): return "Ekvinta"
     if host=="api.frankfurter.dev": return "Frankfurter"
     if host.endswith("algolia.net"):
