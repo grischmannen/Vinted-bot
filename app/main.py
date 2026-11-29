@@ -921,13 +921,26 @@ def vinted_apish_search(filters: dict[str,Any], sort: str = "newest") -> list[di
             catalog_ids.extend(option["id"] for option in vinted_apish_catalog() if option["leaf"] and category_matches(selected,option["label"]))
         if catalog_ids: params["catalog_ids"]=",".join(dict.fromkeys(catalog_ids))
 
+    # API.SH rejects an unfiltered Vinted browse with HTTP 400. Do not send
+    # empty searches (or filters this adapter cannot pass as API.SH ids).
+    if not query and not any(key in params for key in ("price_from","price_to","status_ids","catalog_ids")):
+        raise RuntimeError("Vinted API.SH kräver ett sökord/märke eller ett filter som stöds (kategori, skick eller pris). Lägg till ett sökord i bevakningen.")
+
     try:
         response=httpx.get("https://api.api.sh/vinted/v1/search",params=params,headers={"Accept":"application/json","x-api-key":api_key},timeout=45)
         response.raise_for_status()
         payload=response.json()
     except (httpx.HTTPError,ValueError) as exc:
         code=getattr(getattr(exc,"response",None),"status_code",None)
-        raise RuntimeError(f"Vinted API.SH-sökning misslyckades{f' (HTTP {code})' if code else ''}: {exc}") from exc
+        detail=""
+        response=getattr(exc,"response",None)
+        if response is not None:
+            try:
+                body=response.json()
+                detail=str(body.get("error") or "") if isinstance(body,dict) else ""
+            except ValueError:
+                detail=response.text[:240]
+        raise RuntimeError(f"Vinted API.SH-sökning misslyckades{f' (HTTP {code})' if code else ''}: {detail or exc}") from exc
     if not isinstance(payload,dict) or payload.get("success") is False:
         raise RuntimeError(f"Vinted API.SH returnerade fel: {payload.get('error','oväntat svar') if isinstance(payload,dict) else 'oväntat svar'}")
     rows=payload.get("items",[])
