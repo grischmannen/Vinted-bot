@@ -10,6 +10,7 @@ import time
 import threading
 import unicodedata
 from email.message import EmailMessage
+from email.utils import parsedate_to_datetime
 from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -34,6 +35,7 @@ PLATFORM_KEYS = {"Vinted":"VINTED", "Plick":"PLICK", "Sellpy":"SELLPY", "Depop":
 MARKET_TO_PLATFORM = {"vinted sverige":"Vinted","plick sverige":"Plick","sellpy sverige":"Sellpy","tradera sverige":"Tradera","depop":"Depop","depop uk":"Depop","depop us":"Depop","grailed":"Grailed","ekvinta":"Ekvinta","ekvinta eu":"Ekvinta"}
 PLATFORM_TO_MARKET = {"Vinted":"Vinted Sverige","Plick":"Plick Sverige","Sellpy":"Sellpy Sverige","Tradera":"Tradera Sverige","Depop":"Depop","Grailed":"Grailed","Ekvinta":"Ekvinta"}
 DB_LOCK = asyncio.Lock()
+SCHEDULER_GROUP_SEMAPHORE = asyncio.Semaphore(3)
 LAST_METRIC_PRUNE = 0.0
 FX_CACHE: dict[str,tuple[float,float]] = {}
 VINTED_SESSION = None
@@ -41,6 +43,10 @@ VINTED_SESSION_LOCK = threading.Lock()
 VINTED_FACET_CACHE: dict[tuple[str,str],tuple[float,list[dict[str,Any]]]] = {}
 VINTED_CATALOG_CACHE: tuple[float,list[dict[str,Any]]] | None = None
 VINTED_APISH_CATALOG_CACHE: tuple[float,list[dict[str,Any]]] | None = None
+VINTED_APISH_REQUEST_SEMAPHORE = threading.BoundedSemaphore(2)
+VINTED_APISH_COOLDOWN_LOCK = threading.Lock()
+VINTED_APISH_COOLDOWN_UNTIL = 0.0
+VINTED_APISH_CLIENT = httpx.Client(timeout=45)
 PLICK_OPTION_CACHE: tuple[float,dict[str,list[dict[str,str]]]] | None = None
 PLICK_SIZE_OPTION_CACHE: dict[tuple[str,...],tuple[float,list[dict[str,str]]]] = {}
 SELLPY_FACET_CACHE: dict[str,tuple[float,dict[str,list[str]]]] = {}
@@ -857,14 +863,42 @@ def vinted_apish_key() -> str | None:
     return secret_or_env("VINTED_API_KEY") or secret_or_env("APISH_API_KEY") or secret_or_env("DEPOP_API_KEY")
 
 
+def vinted_apish_get(path: str, params: dict[str,Any], api_key: str) -> httpx.Response:
+    """Reuse connections and cap Vinted-facing concurrency across app workers."""
+    global VINTED_APISH_COOLDOWN_UNTIL
+    with VINTED_APISH_REQUEST_SEMAPHORE:
+        with VINTED_APISH_COOLDOWN_LOCK:
+            wait_seconds=max(0.0,VINTED_APISH_COOLDOWN_UNTIL-time.monotonic())
+        if wait_seconds:
+            time.sleep(wait_seconds)
+        response=VINTED_APISH_CLIENT.get(
+            f"https://api.api.sh/vinted/v1/{path}",
+            params=params,
+            headers={"Accept":"application/json","x-api-key":api_key},
+        )
+        if response.status_code in (429,503):
+            retry_after=response.headers.get("retry-after")
+            try: delay=max(0.0,float(retry_after)) if retry_after is not None else 0.0
+            except (TypeError,ValueError):
+                try:
+                    retry_at=parsedate_to_datetime(str(retry_after))
+                    if retry_at.tzinfo is None: retry_at=retry_at.replace(tzinfo=timezone.utc)
+                    delay=max(0.0,(retry_at-datetime.now(timezone.utc)).total_seconds())
+                except (TypeError,ValueError,OverflowError): delay=0.0
+            if not delay: delay=5.0 if response.status_code==429 else 15.0
+            with VINTED_APISH_COOLDOWN_LOCK:
+                VINTED_APISH_COOLDOWN_UNTIL=max(VINTED_APISH_COOLDOWN_UNTIL,time.monotonic()+min(delay,300.0))
+        response.raise_for_status()
+        return response
+
+
 def vinted_apish_catalog() -> list[dict[str,Any]]:
     global VINTED_APISH_CATALOG_CACHE
     api_key=vinted_apish_key()
     if not api_key: return []
     if not VINTED_APISH_CATALOG_CACHE or time.monotonic()-VINTED_APISH_CATALOG_CACHE[0]>=86400:
         try:
-            response=httpx.get("https://api.api.sh/vinted/v1/catalog",params={"country":"SE"},headers={"Accept":"application/json","x-api-key":api_key},timeout=30)
-            response.raise_for_status()
+            response=vinted_apish_get("catalog",{"country":"SE"},api_key)
             payload=response.json()
             flat=[]
             def walk(nodes,path=()):
@@ -937,8 +971,7 @@ def vinted_apish_search(filters: dict[str,Any], sort: str = "newest") -> list[di
         raise RuntimeError("Vinted API.SH kräver ett sökord/märke eller ett filter som stöds (kategori, skick eller pris). Lägg till ett sökord i bevakningen.")
 
     try:
-        response=httpx.get("https://api.api.sh/vinted/v1/search",params=params,headers={"Accept":"application/json","x-api-key":api_key},timeout=45)
-        response.raise_for_status()
+        response=vinted_apish_get("search",params,api_key)
         payload=response.json()
     except (httpx.HTTPError,ValueError) as exc:
         code=getattr(getattr(exc,"response",None),"status_code",None)
@@ -1955,6 +1988,22 @@ async def refresh_search(search_id:int,suppress_email:bool=False):
     if row: await refresh_search_group([dict(row)],suppress_email)
 
 
+async def refresh_scheduled_group(searches:list[dict[str,Any]],polled_at:float):
+    """Run an independent search alongside a few peers, then record its poll time."""
+    async with SCHEDULER_GROUP_SEMAPHORE:
+        try:
+            await refresh_search_group(searches)
+        except Exception as exc:
+            print("scheduler group:",str(exc)[:300])
+        finally:
+            try:
+                with db() as c:
+                    for search in searches:
+                        c.execute("UPDATE searches SET last_poll=? WHERE id=?",(polled_at,search["id"]))
+            except Exception as exc:
+                print("scheduler poll update:",str(exc)[:200])
+
+
 def email_config():
     with db() as c:
         row=c.execute("SELECT value FROM settings WHERE key='smtp_config'").fetchone()
@@ -2035,10 +2084,8 @@ async def scheduler():
                 last_poll=float(row["last_poll"] or 0)
                 due=(stamp-last_poll>=interval) if last_poll else (int(stamp)%interval>=phase)
                 if due: groups.setdefault((fingerprint,interval),[]).append(row)
-            for group in groups.values():
-                await refresh_search_group(group)
-                with db() as c:
-                    for row in group: c.execute("UPDATE searches SET last_poll=? WHERE id=?",(stamp,row["id"]))
+            if groups:
+                await asyncio.gather(*(refresh_scheduled_group(group,stamp) for group in groups.values()))
         except Exception as e: print("scheduler:",e)
         await asyncio.sleep(max(5,int(os.getenv("POLL_INTERVAL_SECONDS","5"))))
 
