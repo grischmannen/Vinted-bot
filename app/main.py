@@ -21,6 +21,7 @@ import psycopg
 from cryptography.fernet import Fernet, InvalidToken
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import HTMLResponse
+from starlette.middleware.gzip import GZipMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
@@ -169,6 +170,9 @@ def init_db():
                 slow_threshold_ms INTEGER NOT NULL DEFAULT 5000)""")
             c.execute("CREATE INDEX IF NOT EXISTS idx_searches_due ON searches(last_poll,interval_seconds)")
             c.execute("CREATE INDEX IF NOT EXISTS idx_items_search_seen ON items(search_id,first_seen)")
+            c.execute("CREATE INDEX IF NOT EXISTS idx_items_search_status_seen ON items(search_id,status,first_seen DESC,id DESC)")
+            c.execute("CREATE INDEX IF NOT EXISTS idx_items_search_status_price ON items(search_id,status,price,id)")
+            c.execute("CREATE INDEX IF NOT EXISTS idx_items_search_last_seen ON items(search_id,last_seen,id)")
             c.execute("CREATE INDEX IF NOT EXISTS idx_api_metrics_checked ON api_request_metrics(checked_at)")
             c.execute("ALTER TABLE api_request_metrics ADD COLUMN IF NOT EXISTS metric_kind TEXT NOT NULL DEFAULT 'http'")
         bootstrap_admin()
@@ -224,6 +228,10 @@ def init_db():
         c.execute("CREATE TABLE IF NOT EXISTS api_request_metrics(id INTEGER PRIMARY KEY,platform TEXT NOT NULL,endpoint TEXT NOT NULL,duration_ms INTEGER NOT NULL,status_code INTEGER,error_type TEXT,limit_value INTEGER,remaining_value INTEGER,retry_after TEXT,checked_at TEXT NOT NULL,metric_kind TEXT NOT NULL DEFAULT 'http')")
         c.execute("CREATE TABLE IF NOT EXISTS api_limits(platform TEXT PRIMARY KEY,requests_per_minute INTEGER,requests_per_day INTEGER,slow_threshold_ms INTEGER NOT NULL DEFAULT 5000)")
         c.execute("CREATE INDEX IF NOT EXISTS idx_api_metrics_checked ON api_request_metrics(checked_at)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_items_search_seen ON items(search_id,first_seen DESC,id DESC)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_items_search_status_seen ON items(search_id,status,first_seen DESC,id DESC)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_items_search_status_price ON items(search_id,status,price,id)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_items_search_last_seen ON items(search_id,last_seen,id)")
         metrics_columns={r[1] for r in c.execute("PRAGMA table_info(api_request_metrics)")}
         if "metric_kind" not in metrics_columns: c.execute("ALTER TABLE api_request_metrics ADD COLUMN metric_kind TEXT NOT NULL DEFAULT 'http'")
         search_columns={r[1] for r in c.execute("PRAGMA table_info(searches)")}
@@ -1856,22 +1864,31 @@ def matches(item: dict[str,Any], f:dict[str,Any]) -> bool:
     return True
 
 
-def record_item(search_id:int,item:dict[str,Any],queue_email:bool=True):
+def record_items(search_id:int,items:list[dict[str,Any]],queue_email:bool=True):
+    if not items:return
     with db() as c:
-        previous=c.execute("SELECT status FROM items WHERE search_id=? AND platform=? AND source_id=?",(search_id,item["platform"],item["source_id"])).fetchone()
-        if item.get("status")=="sold":
-            if previous: c.execute("UPDATE items SET status='sold',last_seen=? WHERE search_id=? AND platform=? AND source_id=?",(now(),search_id,item["platform"],item["source_id"]))
-            return
-        cur=c.execute("""INSERT INTO items(search_id,platform,source_id,title,price,currency,image,url,brand,size,condition,color,material,status,first_seen,last_seen,notified)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1) ON CONFLICT(search_id,platform,source_id) DO NOTHING RETURNING id""",
-        (search_id,item["platform"],item["source_id"],item["title"],item.get("price"),item.get("currency","SEK"),item.get("image"),item["url"],item.get("brand"),item.get("size"),item.get("condition"),item.get("color"),item.get("material"),item.get("status","unknown"),now(),now()))
-        inserted=cur.fetchone()
-        if inserted:
-            if queue_email:
-                enabled=c.execute("SELECT email_notifications_enabled FROM searches WHERE id=?",(search_id,)).fetchone()
-                if enabled and enabled[0]: c.execute("INSERT INTO email_outbox(search_id,item_id,created_at) VALUES(?,?,?) ON CONFLICT(item_id) DO NOTHING",(search_id,inserted["id"],now()))
-        else:
-            c.execute("UPDATE items SET title=?,price=?,image=?,url=?,status=?,last_seen=? WHERE search_id=? AND platform=? AND source_id=?",(item["title"],item.get("price"),item.get("image"),item["url"],item.get("status","unknown"),now(),search_id,item["platform"],item["source_id"]))
+        stamp=now()
+        enabled=False
+        if queue_email:
+            search=c.execute("SELECT email_notifications_enabled FROM searches WHERE id=?",(search_id,)).fetchone()
+            enabled=bool(search and search[0])
+        for item in items:
+            key=(search_id,item["platform"],item["source_id"])
+            if item.get("status")=="sold":
+                c.execute("UPDATE items SET status='sold',last_seen=? WHERE search_id=? AND platform=? AND source_id=?",(stamp,*key))
+                continue
+            cur=c.execute("""INSERT INTO items(search_id,platform,source_id,title,price,currency,image,url,brand,size,condition,color,material,status,first_seen,last_seen,notified)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1) ON CONFLICT(search_id,platform,source_id) DO NOTHING RETURNING id""",
+            (search_id,item["platform"],item["source_id"],item["title"],item.get("price"),item.get("currency","SEK"),item.get("image"),item["url"],item.get("brand"),item.get("size"),item.get("condition"),item.get("color"),item.get("material"),item.get("status","unknown"),stamp,stamp))
+            inserted=cur.fetchone()
+            if inserted and enabled:
+                c.execute("INSERT INTO email_outbox(search_id,item_id,created_at) VALUES(?,?,?) ON CONFLICT(item_id) DO NOTHING",(search_id,inserted["id"],stamp))
+            elif not inserted:
+                c.execute("UPDATE items SET title=?,price=?,image=?,url=?,status=?,last_seen=? WHERE search_id=? AND platform=? AND source_id=?",(item["title"],item.get("price"),item.get("image"),item["url"],item.get("status","unknown"),stamp,*key))
+
+
+def record_item(search_id:int,item:dict[str,Any],queue_email:bool=True):
+    record_items(search_id,[item],queue_email)
 
 
 async def refresh_search_group(searches:list[dict[str,Any]],suppress_email:bool=False):
@@ -1883,6 +1900,7 @@ async def refresh_search_group(searches:list[dict[str,Any]],suppress_email:bool=
         try:
             results=await asyncio.to_thread(search_platform,platform,filters,first["sort"])
             log_api_metric(f"https://{platform.casefold()}.connector/search",(time.perf_counter()-started)*1000,200,metric_kind="connector")
+            matching=[]
             for item in results:
                 local_filters=filters
                 if platform=="Tradera":
@@ -1891,9 +1909,10 @@ async def refresh_search_group(searches:list[dict[str,Any]],suppress_email:bool=
                     if filters.get("price_min") not in (None,""): local_filters["price_min"]=""
                     if filters.get("price_max") not in (None,""): local_filters["price_max"]=""
                 if matches(item,local_filters):
-                    for search in searches:
-                        first_fetch=not float(search.get("last_poll") or 0)
-                        record_item(search["id"],item,not (suppress_email or first_fetch))
+                    matching.append(item)
+            for search in searches:
+                first_fetch=not float(search.get("last_poll") or 0)
+                record_items(search["id"],matching,not (suppress_email or first_fetch))
             with db() as c: c.execute("INSERT INTO connector_status VALUES(?,?,?,?) ON CONFLICT(platform) DO UPDATE SET state=excluded.state,message=excluded.message,checked_at=excluded.checked_at",(platform,"connected" if results else "no_results","Anslutningen svarade utan fel.",now()))
         except RuntimeError as exc:
             log_api_metric(f"https://{platform.casefold()}.connector/search",(time.perf_counter()-started)*1000,None,error_type="connector_error",metric_kind="connector")
@@ -2006,8 +2025,16 @@ async def lifespan(app):
 
 
 app=FastAPI(title="Market search",lifespan=lifespan)
+app.add_middleware(GZipMiddleware,minimum_size=1024)
 app.mount("/static",StaticFiles(directory=ROOT/"static"),name="static")
 templates=Jinja2Templates(directory=ROOT/"templates")
+
+@app.middleware("http")
+async def static_asset_cache(request:Request,call_next):
+    response=await call_next(request)
+    if request.url.path.startswith("/static/"):
+        response.headers["Cache-Control"]="public, max-age=86400"
+    return response
 
 @app.post("/api/auth/login")
 async def login(request:Request,response:Response):
@@ -2117,11 +2144,20 @@ async def edit_search(sid:int,payload:dict[str,Any],user=Depends(require_user)):
     return {"id":sid,"updated":True,"queued":True}
 
 @app.get("/api/searches/{sid}/items")
-def search_items(sid:int, sort:str|None=None,user=Depends(require_user)):
+def search_items(sid:int, sort:str|None=None,limit:int=40,offset:int=0,since:str|None=None,user=Depends(require_user)):
     with db() as c:
         s=owner_search(sid,user["id"])
-        order={"newest":"first_seen DESC","cheapest":"price ASC","expensive":"price DESC"}.get(sort or s["sort"],"first_seen DESC")
-        return [dict(r) for r in c.execute(f"SELECT * FROM items WHERE search_id=? AND status!='sold' ORDER BY {order}",(sid,))]
+        order={"newest":"first_seen DESC,id DESC","cheapest":"price ASC,id ASC","expensive":"price DESC,id DESC"}.get(sort or s["sort"],"first_seen DESC,id DESC")
+        server_time=now()
+        if since:
+            # Include sold rows in deltas so browsers can evict cached listings.
+            rows=c.execute(f"SELECT * FROM items WHERE search_id=? AND last_seen>=? ORDER BY {order} LIMIT 2001",(sid,since)).fetchall()
+            return {"items":[dict(r) for r in rows[:2000]],"truncated":len(rows)>2000,"server_time":server_time}
+        limit=max(1,min(100,int(limit)))
+        offset=max(0,int(offset))
+        rows=c.execute(f"SELECT * FROM items WHERE search_id=? AND status!='sold' ORDER BY {order} LIMIT ? OFFSET ?",(sid,limit+1,offset)).fetchall()
+        items=[dict(r) for r in rows[:limit]]
+        return {"items":items,"offset":offset,"next_offset":offset+len(items),"has_more":len(rows)>limit,"server_time":server_time}
 
 @app.patch("/api/searches/{sid}/settings")
 def update_search_settings(sid:int,payload:dict[str,Any],user=Depends(require_user)):
