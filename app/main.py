@@ -611,11 +611,20 @@ def vinted_session():
 
 
 def vinted_headers_and_cookies(client) -> tuple[dict[str,str],dict[str,str]]:
-    cookies=client.cookies.get_dict()
+    # The wrapper returns cookies from only the final homepage response. Its
+    # cloudscraper session can also hold cookies set during redirects, so merge
+    # both jars before building the API request.
+    cookies={}
+    scraper=getattr(client,"scraper",None)
+    for jar in (getattr(scraper,"cookies",None),getattr(client,"cookies",None)):
+        if jar is not None:
+            try: cookies.update(jar.get_dict())
+            except Exception: continue
     token=cookies.get("access_token_web")
     anon=cookies.get("anon_id")
-    if not token or not anon:
-        raise RuntimeError("Vinted Sverige-sessionen saknar nödvändiga publika sessionvärden.")
+    missing=[name for name,value in (("access_token_web",token),("anon_id",anon)) if not value]
+    if missing:
+        raise RuntimeError(f"Vinted Sverige-sessionen saknar cookie: {', '.join(missing)}.")
     headers={k:v for k,v in client.headers.items() if k.lower()!="host"}
     headers.update({"Accept":"application/json, text/plain, */*","Authorization":f"Bearer {token}","x-anon-id":anon,"Locale":"sv-SE","Origin":"https://www.vinted.se","Referer":"https://www.vinted.se/"})
     return headers,cookies
