@@ -103,7 +103,7 @@ class HybridRow:
 
 
 def hybrid_row_factory(cursor):
-    names=[column.name for column in cursor.description]
+    names=[column.name for column in cursor.description] if cursor.description else []
     return lambda values: HybridRow(values,names)
 
 
