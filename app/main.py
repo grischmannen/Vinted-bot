@@ -1498,12 +1498,12 @@ def email_config():
 
 def send_email(recipient:str,subject:str,body:str):
     conf=email_config()
-    host=conf.get("smtp_host","").strip(); port=int(conf.get("smtp_port",587))
-    username=conf.get("smtp_username","").strip(); password=get_secret("SMTP_PASSWORD") or ""
-    sender=conf.get("sender","").strip() or username
+    host=conf.get("smtp_host","smtp.gmail.com").strip(); port=int(conf.get("smtp_port",465))
+    username=conf.get("sender","").strip(); password=get_secret("SMTP_PASSWORD") or ""
+    sender=conf.get("sender","").strip()
     if not host or not sender: raise RuntimeError("Ange SMTP-server och avsändaradress i Inställningar.")
     msg=EmailMessage(); msg["Subject"]=subject; msg["From"]=sender; msg["To"]=recipient; msg.set_content(body)
-    mode=conf.get("security","starttls")
+    mode=conf.get("security","ssl")
     if mode=="ssl":
         with smtplib.SMTP_SSL(host,port,timeout=20) as smtp:
             if username: smtp.login(username,password)
@@ -1770,11 +1770,10 @@ def save_email_settings(payload:dict[str,Any]):
     recipient=str(payload.get("recipient","")).strip()
     if recipient and ("@" not in recipient or "." not in recipient.rsplit("@",1)[-1]):
         raise HTTPException(400,"Ange en giltig e-postadress.")
-    try: port=max(1,min(65535,int(payload.get("smtp_port",587))))
-    except (TypeError,ValueError): raise HTTPException(400,"Ogiltig SMTP-port.")
-    security=payload.get("security","starttls")
-    if security not in {"starttls","ssl","none"}: raise HTTPException(400,"Ogiltig SMTP-säkerhet.")
-    config={"recipient":recipient,"smtp_host":str(payload.get("smtp_host","")).strip(),"smtp_port":port,"smtp_username":str(payload.get("smtp_username","")).strip(),"sender":str(payload.get("sender","")).strip(),"security":security}
+    sender=str(payload.get("sender","")).strip()
+    if sender and ("@" not in sender or "." not in sender.rsplit("@",1)[-1]):
+        raise HTTPException(400,"Ange en giltig Gmail-adress som avsändare.")
+    config={"recipient":recipient,"smtp_host":"smtp.gmail.com","smtp_port":465,"smtp_username":sender,"sender":sender,"security":"ssl"}
     previous=email_config().get("recipient","").casefold()
     with db() as c:
         encrypted_config=fernet().encrypt(json.dumps(config).encode()).decode()
@@ -1791,6 +1790,8 @@ def save_email_settings(payload:dict[str,Any]):
 def send_email_verification(request:Request):
     config=email_config()
     if not config.get("recipient"): raise HTTPException(400,"Spara din e-postadress först.")
+    if not config.get("sender") or not config.get("password_configured"):
+        raise HTTPException(400,"Spara Gmail-adressen och dess applösenord först. Googles vanliga kontolösenord fungerar normalt inte för SMTP.")
     token=secrets.token_urlsafe(32)
     digest=hashlib.sha256(token.encode()).hexdigest()
     expires=time.time()+24*60*60
