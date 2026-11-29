@@ -2188,6 +2188,25 @@ def update_user(user_id:int,payload:dict[str,Any],user=Depends(require_admin)):
     return {"ok":True}
 
 
+@app.delete("/api/admin/users/{user_id}")
+def delete_user(user_id:int,user=Depends(require_admin)):
+    if user_id==user["id"]: raise HTTPException(400,"Du kan inte ta bort ditt eget konto.")
+    with db() as c:
+        target=c.execute("SELECT id,is_admin FROM app_users WHERE id=?",(user_id,)).fetchone()
+        if not target: raise HTTPException(404,"Kontot hittades inte.")
+        if target["is_admin"]:
+            admins=c.execute("SELECT COUNT(*) AS n FROM app_users WHERE is_admin=1 AND is_active=1").fetchone()["n"]
+            if admins<=1: raise HTTPException(400,"Det sista aktiva adminkontot kan inte tas bort.")
+        search_ids=[row[0] for row in c.execute("SELECT id FROM searches WHERE user_id=?",(user_id,)).fetchall()]
+        for search_id in search_ids:
+            c.execute("DELETE FROM email_outbox WHERE search_id=?",(search_id,))
+            c.execute("DELETE FROM items WHERE search_id=?",(search_id,))
+        c.execute("DELETE FROM searches WHERE user_id=?",(user_id,))
+        c.execute("DELETE FROM user_sessions WHERE user_id=?",(user_id,))
+        c.execute("DELETE FROM app_users WHERE id=?",(user_id,))
+    return {"ok":True}
+
+
 @app.post("/api/admin/users/{user_id}/reset-code")
 def reset_user_code(user_id:int,user=Depends(require_admin)):
     code=secrets.token_urlsafe(24)
