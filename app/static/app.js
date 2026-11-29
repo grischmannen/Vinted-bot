@@ -3,7 +3,7 @@ const authenticated=appShell&&!appShell.hidden;
 const home=document.querySelector('#home'),form=document.querySelector('#form'),results=document.querySelector('#results'),settings=document.querySelector('#settings-panel'),adminPanel=document.querySelector('#admin-panel');
 let editingSearchId=null,activeSearch=null,account={min_interval_seconds:300,max_searches:3},apiStatusCache=[];
 
-function show(which){[home,form,results,settings,adminPanel].filter(Boolean).forEach(x=>x.hidden=x!==which)}
+function show(which){const onHome=which===home;const inHome=onHome||which===form||which===results;home.hidden=!inHome;document.querySelector('#search-cards').hidden=!onHome;home.querySelector('.note').hidden=!onHome;form.hidden=which!==form;results.hidden=which!==results;settings.hidden=which!==settings;if(adminPanel)adminPanel.hidden=which!==adminPanel}
 function esc(x){return String(x??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 async function jsonFetch(url,options={}){const response=await fetch(url,options);const data=await response.json().catch(()=>({}));if(response.status===401&&authenticated){location.reload();throw new Error('Sessionen har gått ut. Logga in igen.')}return {response,data}}
 
