@@ -5,15 +5,38 @@ services:
     ports:
       - "8000:8000"
     environment:
+      DATABASE_URL: ${DATABASE_URL:-postgresql://market:market-local-only@postgres:5432/market_search}
       DATABASE_PATH: /data/market-search.db
       TRADERA_APP_ID: ${TRADERA_APP_ID:-}
       TRADERA_APP_KEY: ${TRADERA_APP_KEY:-}
       SELLPY_ALGOLIA_APP_ID: ${SELLPY_ALGOLIA_APP_ID:-}
       SELLPY_ALGOLIA_SEARCH_KEY: ${SELLPY_ALGOLIA_SEARCH_KEY:-}
       APP_ENCRYPTION_KEY: ${APP_ENCRYPTION_KEY:-}
-      POLL_INTERVAL_SECONDS: ${POLL_INTERVAL_SECONDS:-60}
+      LOGIN_CODE_PEPPER: ${LOGIN_CODE_PEPPER:-}
+      BOOTSTRAP_ADMIN_CODE: ${BOOTSTRAP_ADMIN_CODE:-}
+      COOKIE_SECURE: ${COOKIE_SECURE:-0}
+      POLL_INTERVAL_SECONDS: ${POLL_INTERVAL_SECONDS:-5}
     volumes:
       - market_data:/data
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+  postgres:
+    image: postgres:17-alpine
+    container_name: market-search-postgres
+    environment:
+      POSTGRES_USER: market
+      POSTGRES_PASSWORD: market-local-only
+      POSTGRES_DB: market_search
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U market -d market_search"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
     restart: unless-stopped
 volumes:
   market_data:
+  postgres_data:

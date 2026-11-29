@@ -1,6 +1,9 @@
 import asyncio
+import hashlib
+import hmac
 import json
 import os
+import secrets
 import smtplib
 import sqlite3
 import time
@@ -13,20 +16,23 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+import psycopg
 from cryptography.fernet import Fernet, InvalidToken
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
-from fastapi import Request
 
 ROOT = Path(__file__).resolve().parent
 DB_PATH = os.getenv("DATABASE_PATH", str(ROOT.parent / "market-search.db"))
+DATABASE_URL = os.getenv("DATABASE_URL", "").replace("postgres://", "postgresql://", 1)
+USE_POSTGRES = DATABASE_URL.startswith(("postgres://", "postgresql://"))
 PLATFORMS = ["Vinted", "Plick", "Sellpy", "Tradera", "Depop", "Grailed", "Ekvinta"]
 PLATFORM_KEYS = {"Vinted":"VINTED", "Plick":"PLICK", "Sellpy":"SELLPY", "Depop":"DEPOP", "Grailed":"GRAILED"}
 MARKET_TO_PLATFORM = {"vinted sverige":"Vinted","plick sverige":"Plick","sellpy sverige":"Sellpy","tradera sverige":"Tradera","depop":"Depop","depop uk":"Depop","depop us":"Depop","grailed":"Grailed","ekvinta":"Ekvinta","ekvinta eu":"Ekvinta"}
 PLATFORM_TO_MARKET = {"Vinted":"Vinted Sverige","Plick":"Plick Sverige","Sellpy":"Sellpy Sverige","Tradera":"Tradera Sverige","Depop":"Depop","Grailed":"Grailed","Ekvinta":"Ekvinta"}
 DB_LOCK = asyncio.Lock()
+LAST_METRIC_PRUNE = 0.0
 FX_CACHE: dict[str,tuple[float,float]] = {}
 VINTED_SESSION = None
 VINTED_SESSION_LOCK = threading.Lock()
@@ -66,14 +72,50 @@ CATEGORY_GROUPS = [
     ("Böcker & media", ("böcker", "books", "media", "filmer", "musik")),
     ("Leksaker & spel", ("leksaker", "toys", "spel", "games", "samlarobjekt", "samlarobjekt")),
 ]
-GENERAL_DEFAULTS = {"theme": "dark", "default_interval_seconds": 60}
+GENERAL_DEFAULTS = {"theme": "dark", "default_interval_seconds": 300}
+
+
+class PostgresConnection:
+    """Keep the existing small SQL layer usable with PostgreSQL."""
+    def __init__(self, connection):
+        self.connection = connection
+
+    def execute(self, statement, params=()):
+        statement = statement.replace("?", "%s")
+        return self.connection.execute(statement, params)
+
+    def __getattr__(self, name):
+        return getattr(self.connection, name)
+
+
+class HybridRow:
+    def __init__(self, values, names):
+        self.values=tuple(values)
+        self.names=tuple(names)
+        self.index={name:i for i,name in enumerate(self.names)}
+
+    def __getitem__(self, key):
+        return self.values[self.index[key]] if isinstance(key,str) else self.values[key]
+
+    def __iter__(self): return iter(self.values)
+    def __len__(self): return len(self.values)
+    def keys(self): return self.names
+
+
+def hybrid_row_factory(cursor):
+    names=[column.name for column in cursor.description]
+    return lambda values: HybridRow(values,names)
 
 
 @contextmanager
 def db():
-    Path(DB_PATH).parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
+    if USE_POSTGRES:
+        conn = PostgresConnection(psycopg.connect(DATABASE_URL, row_factory=hybrid_row_factory))
+    else:
+        Path(DB_PATH).parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(DB_PATH)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys=ON")
     try:
         yield conn
         conn.commit()
@@ -85,9 +127,54 @@ def db():
 
 
 def init_db():
+    if USE_POSTGRES:
+        with db() as c:
+            c.execute("""CREATE TABLE IF NOT EXISTS app_users(
+                id BIGSERIAL PRIMARY KEY, code_hash TEXT UNIQUE NOT NULL, display_name TEXT NOT NULL,
+                email TEXT NOT NULL DEFAULT '', is_admin INTEGER NOT NULL DEFAULT 0,
+                is_active INTEGER NOT NULL DEFAULT 1, min_interval_seconds INTEGER NOT NULL DEFAULT 300,
+                max_searches INTEGER NOT NULL DEFAULT 3, created_at TEXT NOT NULL)""")
+            c.execute("""CREATE TABLE IF NOT EXISTS user_sessions(
+                token_hash TEXT PRIMARY KEY, user_id BIGINT NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,
+                expires_at TEXT NOT NULL, created_at TEXT NOT NULL)""")
+            c.execute("""CREATE TABLE IF NOT EXISTS searches(
+                id BIGSERIAL PRIMARY KEY, user_id BIGINT NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,
+                name TEXT NOT NULL, filters TEXT NOT NULL, platforms TEXT NOT NULL, markets TEXT NOT NULL,
+                sort TEXT NOT NULL DEFAULT 'newest', interval_seconds INTEGER NOT NULL DEFAULT 300,
+                email_notifications_enabled INTEGER NOT NULL DEFAULT 1, last_poll DOUBLE PRECISION NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL)""")
+            c.execute("""CREATE TABLE IF NOT EXISTS items(
+                id BIGSERIAL PRIMARY KEY, search_id BIGINT NOT NULL REFERENCES searches(id) ON DELETE CASCADE,
+                platform TEXT NOT NULL, source_id TEXT NOT NULL, title TEXT NOT NULL, price DOUBLE PRECISION,
+                currency TEXT NOT NULL DEFAULT 'SEK', image TEXT, url TEXT NOT NULL, brand TEXT, size TEXT,
+                condition TEXT, color TEXT, material TEXT, status TEXT NOT NULL DEFAULT 'unknown',
+                first_seen TEXT NOT NULL, last_seen TEXT NOT NULL, notified INTEGER NOT NULL DEFAULT 0,
+                UNIQUE(search_id,platform,source_id))""")
+            c.execute("CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL)")
+            c.execute("""CREATE TABLE IF NOT EXISTS connector_status(
+                platform TEXT PRIMARY KEY,state TEXT NOT NULL,message TEXT NOT NULL,checked_at TEXT NOT NULL)""")
+            c.execute("""CREATE TABLE IF NOT EXISTS email_outbox(
+                id BIGSERIAL PRIMARY KEY, search_id BIGINT NOT NULL REFERENCES searches(id) ON DELETE CASCADE,
+                item_id BIGINT NOT NULL UNIQUE, created_at TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+                last_error TEXT,sent_at TEXT)""")
+            c.execute("""CREATE TABLE IF NOT EXISTS api_request_metrics(
+                id BIGSERIAL PRIMARY KEY, platform TEXT NOT NULL, endpoint TEXT NOT NULL,
+                duration_ms INTEGER NOT NULL, status_code INTEGER, error_type TEXT,
+                limit_value INTEGER, remaining_value INTEGER, retry_after TEXT, checked_at TEXT NOT NULL,
+                metric_kind TEXT NOT NULL DEFAULT 'http')""")
+            c.execute("""CREATE TABLE IF NOT EXISTS api_limits(
+                platform TEXT PRIMARY KEY, requests_per_minute INTEGER, requests_per_day INTEGER,
+                slow_threshold_ms INTEGER NOT NULL DEFAULT 5000)""")
+            c.execute("CREATE INDEX IF NOT EXISTS idx_searches_due ON searches(last_poll,interval_seconds)")
+            c.execute("CREATE INDEX IF NOT EXISTS idx_items_search_seen ON items(search_id,first_seen)")
+            c.execute("CREATE INDEX IF NOT EXISTS idx_api_metrics_checked ON api_request_metrics(checked_at)")
+            c.execute("ALTER TABLE api_request_metrics ADD COLUMN IF NOT EXISTS metric_kind TEXT NOT NULL DEFAULT 'http'")
+        bootstrap_admin()
+        return
+
     with db() as c:
         c.executescript("""
-        CREATE TABLE IF NOT EXISTS searches(id INTEGER PRIMARY KEY, name TEXT NOT NULL, filters TEXT NOT NULL, platforms TEXT NOT NULL, markets TEXT NOT NULL, sort TEXT NOT NULL DEFAULT 'newest', interval_seconds INTEGER NOT NULL DEFAULT 60, email_notifications_enabled INTEGER NOT NULL DEFAULT 1, last_poll REAL NOT NULL DEFAULT 0, created_at TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS searches(id INTEGER PRIMARY KEY, name TEXT NOT NULL, filters TEXT NOT NULL, platforms TEXT NOT NULL, markets TEXT NOT NULL, sort TEXT NOT NULL DEFAULT 'newest', interval_seconds INTEGER NOT NULL DEFAULT 300, email_notifications_enabled INTEGER NOT NULL DEFAULT 1, last_poll REAL NOT NULL DEFAULT 0, created_at TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS items(id INTEGER PRIMARY KEY, search_id INTEGER NOT NULL, platform TEXT NOT NULL, source_id TEXT NOT NULL, title TEXT NOT NULL, price REAL, currency TEXT NOT NULL DEFAULT 'SEK', image TEXT, url TEXT NOT NULL, brand TEXT, size TEXT, condition TEXT, color TEXT, material TEXT, status TEXT NOT NULL DEFAULT 'unknown', first_seen TEXT NOT NULL, last_seen TEXT NOT NULL, notified INTEGER NOT NULL DEFAULT 0, UNIQUE(platform,source_id));
         CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS connector_status(platform TEXT PRIMARY KEY,state TEXT NOT NULL,message TEXT NOT NULL,checked_at TEXT NOT NULL);
@@ -130,6 +217,174 @@ def init_db():
         for prefix in unsupported_prefixes:
             c.execute("DELETE FROM settings WHERE key LIKE ?",(f"secret:{prefix}_%",))
         c.execute("DELETE FROM connector_status WHERE platform NOT IN ("+",".join("?" for _ in PLATFORMS)+")",tuple(PLATFORMS))
+        c.execute("CREATE TABLE IF NOT EXISTS app_users(id INTEGER PRIMARY KEY,code_hash TEXT UNIQUE NOT NULL,display_name TEXT NOT NULL,email TEXT NOT NULL DEFAULT '',is_admin INTEGER NOT NULL DEFAULT 0,is_active INTEGER NOT NULL DEFAULT 1,min_interval_seconds INTEGER NOT NULL DEFAULT 300,max_searches INTEGER NOT NULL DEFAULT 3,created_at TEXT NOT NULL)")
+        c.execute("CREATE TABLE IF NOT EXISTS user_sessions(token_hash TEXT PRIMARY KEY,user_id INTEGER NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,expires_at TEXT NOT NULL,created_at TEXT NOT NULL)")
+        c.execute("CREATE TABLE IF NOT EXISTS api_request_metrics(id INTEGER PRIMARY KEY,platform TEXT NOT NULL,endpoint TEXT NOT NULL,duration_ms INTEGER NOT NULL,status_code INTEGER,error_type TEXT,limit_value INTEGER,remaining_value INTEGER,retry_after TEXT,checked_at TEXT NOT NULL,metric_kind TEXT NOT NULL DEFAULT 'http')")
+        c.execute("CREATE TABLE IF NOT EXISTS api_limits(platform TEXT PRIMARY KEY,requests_per_minute INTEGER,requests_per_day INTEGER,slow_threshold_ms INTEGER NOT NULL DEFAULT 5000)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_api_metrics_checked ON api_request_metrics(checked_at)")
+        metrics_columns={r[1] for r in c.execute("PRAGMA table_info(api_request_metrics)")}
+        if "metric_kind" not in metrics_columns: c.execute("ALTER TABLE api_request_metrics ADD COLUMN metric_kind TEXT NOT NULL DEFAULT 'http'")
+        search_columns={r[1] for r in c.execute("PRAGMA table_info(searches)")}
+        if "user_id" not in search_columns:
+            c.execute("ALTER TABLE searches ADD COLUMN user_id INTEGER REFERENCES app_users(id)")
+    bootstrap_admin()
+
+
+def bootstrap_admin():
+    code=os.getenv("BOOTSTRAP_ADMIN_CODE", "").strip()
+    with db() as c:
+        row=c.execute("SELECT id FROM app_users WHERE is_admin=1 ORDER BY id LIMIT 1").fetchone()
+        if not row and code:
+            c.execute("INSERT INTO app_users(code_hash,display_name,is_admin,min_interval_seconds,max_searches,created_at) VALUES(?,?,1,60,100000,?) ON CONFLICT(code_hash) DO NOTHING",(code_digest(code),"Admin",now()))
+            row=c.execute("SELECT id FROM app_users WHERE code_hash=?",(code_digest(code),)).fetchone()
+        if row:
+            c.execute("UPDATE searches SET user_id=? WHERE user_id IS NULL",(row["id"],))
+        row=c.execute("SELECT value FROM settings WHERE key='general'").fetchone()
+        if not row:
+            c.execute("INSERT INTO settings(key,value) VALUES('general',?) ON CONFLICT(key) DO NOTHING",(json.dumps(GENERAL_DEFAULTS),))
+
+
+def login_pepper() -> bytes:
+    configured=os.getenv("LOGIN_CODE_PEPPER")
+    if configured: return configured.encode()
+    configured=os.getenv("APP_ENCRYPTION_KEY")
+    key_path=Path(DB_PATH).parent/".app-encryption-key"
+    if configured:
+        value=configured.encode()
+    else:
+        key_path.parent.mkdir(parents=True,exist_ok=True)
+        if not key_path.exists(): key_path.write_bytes(Fernet.generate_key())
+        value=key_path.read_bytes().strip()
+    import base64
+    try: return base64.urlsafe_b64decode(value)
+    except Exception: return value
+
+
+def code_digest(code: str) -> str:
+    return hmac.new(login_pepper(),code.encode(),hashlib.sha256).hexdigest()
+
+
+def session_digest(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def current_user(request: Request):
+    token=request.cookies.get("market_session","")
+    if not token: return None
+    with db() as c:
+        row=c.execute("""SELECT u.id,u.display_name,u.email,u.is_admin,u.is_active,
+            u.min_interval_seconds,u.max_searches FROM user_sessions s
+            JOIN app_users u ON u.id=s.user_id WHERE s.token_hash=? AND s.expires_at>?""",
+            (session_digest(token),now())).fetchone()
+    if not row or not row["is_active"]: return None
+    return dict(row)
+
+
+def require_user(request: Request):
+    user=current_user(request)
+    if not user: raise HTTPException(401,"Logga in för att fortsätta.")
+    return user
+
+
+def require_admin(user=Depends(require_user)):
+    if not user["is_admin"]: raise HTTPException(403,"Adminbehörighet krävs.")
+    return user
+
+
+def login_cookie_secure() -> bool:
+    return os.getenv("COOKIE_SECURE","1" if USE_POSTGRES else "0").strip().lower() in {"1","true","yes"}
+
+
+def owner_search(search_id:int,user_id:int):
+    with db() as c:
+        row=c.execute("SELECT * FROM searches WHERE id=? AND user_id=?",(search_id,user_id)).fetchone()
+    if not row: raise HTTPException(404,"Bevakningen hittades inte")
+    return row
+
+
+def api_platform_for_url(url) -> str|None:
+    parsed=httpx.URL(str(url))
+    host=parsed.host.casefold()
+    path=parsed.path.casefold()
+    if host.endswith(".connector"): return host.split(".",1)[0].title()
+    if host=="api.tradera.com": return "Tradera"
+    if host=="api.vinted.se": return "Vinted"
+    if host.endswith("plick.se"): return "Plick"
+    if host=="api.api.sh": return "Depop"
+    if host.endswith("ekvinta.com"): return "Ekvinta"
+    if host=="api.frankfurter.dev": return "Frankfurter"
+    if host.endswith("algolia.net"):
+        return "Sellpy" if "marketitem" in path or "prod_" in path else "Grailed"
+    # Match configured custom feeds by host without retaining their query strings.
+    try:
+        with db() as c:
+            rows=c.execute("SELECT key,value FROM settings WHERE key LIKE 'secret:%_FEED_URL'").fetchall()
+        for row in rows:
+            name=row["key"].removeprefix("secret:")
+            prefix=name.removesuffix("_FEED_URL")
+            try: feed_host=httpx.URL(fernet().decrypt(row["value"].encode()).decode()).host.casefold()
+            except (InvalidToken,ValueError): continue
+            if host==feed_host:
+                return next((p for p,k in PLATFORM_KEYS.items() if k==prefix),prefix.title())
+    except Exception:
+        pass
+    return None
+
+
+def header_int(headers, *names):
+    for name in names:
+        raw=headers.get(name)
+        if raw is not None:
+            try: return int(str(raw).split(",",1)[0].strip())
+            except (TypeError,ValueError): pass
+    return None
+
+
+def log_api_metric(url, elapsed_ms:int, status_code:int|None, headers=None, error_type:str|None=None, metric_kind="http"):
+    platform=api_platform_for_url(url)
+    if not platform: return
+    endpoint=f"{httpx.URL(str(url)).scheme}://{httpx.URL(str(url)).host}{httpx.URL(str(url)).path}"[:500]
+    headers=headers or {}
+    limit_value=header_int(headers,"ratelimit-limit","x-ratelimit-limit","x-rate-limit-limit")
+    remaining=header_int(headers,"ratelimit-remaining","x-ratelimit-remaining","x-rate-limit-remaining")
+    retry_after=headers.get("retry-after")
+    checked=now()
+    try:
+        with db() as c:
+            c.execute("INSERT INTO api_request_metrics(platform,endpoint,duration_ms,status_code,error_type,limit_value,remaining_value,retry_after,checked_at,metric_kind) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (platform,endpoint,max(0,int(elapsed_ms)),status_code,error_type,limit_value,remaining,str(retry_after)[:100] if retry_after else None,checked,metric_kind))
+    except Exception as exc:
+        print("api metrics:",str(exc)[:200])
+
+
+_HTTPX_CLIENT_REQUEST=httpx.Client.request
+def _tracked_httpx_request(self, method, url, *args, **kwargs):
+    started=time.perf_counter()
+    try:
+        response=_HTTPX_CLIENT_REQUEST(self,method,url,*args,**kwargs)
+        status=response.status_code
+        message=""
+        if status==429:
+            message="rate_limit"
+        elif status in (401,403):
+            message="auth_error"
+        elif status>=400:
+            message="provider_error"
+        else:
+            try:
+                body=response.text[:1000].casefold()
+                if any(term in body for term in ("rate limit","rate_limit","quota exceeded","too many requests")):
+                    message="quota_error"
+            except Exception: pass
+        log_api_metric(url,(time.perf_counter()-started)*1000,status,response.headers,message or None)
+        return response
+    except httpx.HTTPError as exc:
+        error="timeout" if isinstance(exc,httpx.TimeoutException) else "network_error"
+        log_api_metric(url,(time.perf_counter()-started)*1000,None,error_type=error)
+        raise
+
+
+httpx.Client.request=_tracked_httpx_request
 
 
 def fernet() -> Fernet:
@@ -1443,29 +1698,31 @@ def matches(item: dict[str,Any], f:dict[str,Any]) -> bool:
 
 def record_item(search_id:int,item:dict[str,Any],queue_email:bool=True):
     with db() as c:
-        previous=c.execute("SELECT status FROM items WHERE platform=? AND source_id=?",(item["platform"],item["source_id"])).fetchone()
+        previous=c.execute("SELECT status FROM items WHERE search_id=? AND platform=? AND source_id=?",(search_id,item["platform"],item["source_id"])).fetchone()
         if item.get("status")=="sold":
-            if previous: c.execute("UPDATE items SET status='sold',last_seen=? WHERE platform=? AND source_id=?",(now(),item["platform"],item["source_id"]))
+            if previous: c.execute("UPDATE items SET status='sold',last_seen=? WHERE search_id=? AND platform=? AND source_id=?",(now(),search_id,item["platform"],item["source_id"]))
             return
         cur=c.execute("""INSERT INTO items(search_id,platform,source_id,title,price,currency,image,url,brand,size,condition,color,material,status,first_seen,last_seen,notified)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1) ON CONFLICT(search_id,platform,source_id) DO NOTHING""",
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1) ON CONFLICT(search_id,platform,source_id) DO NOTHING RETURNING id""",
         (search_id,item["platform"],item["source_id"],item["title"],item.get("price"),item.get("currency","SEK"),item.get("image"),item["url"],item.get("brand"),item.get("size"),item.get("condition"),item.get("color"),item.get("material"),item.get("status","unknown"),now(),now()))
-        if cur.rowcount:
+        inserted=cur.fetchone()
+        if inserted:
             if queue_email:
                 enabled=c.execute("SELECT email_notifications_enabled FROM searches WHERE id=?",(search_id,)).fetchone()
-                if enabled and enabled[0]: c.execute("INSERT OR IGNORE INTO email_outbox(search_id,item_id,created_at) VALUES(?,?,?)",(search_id,cur.lastrowid,now()))
+                if enabled and enabled[0]: c.execute("INSERT INTO email_outbox(search_id,item_id,created_at) VALUES(?,?,?) ON CONFLICT(item_id) DO NOTHING",(search_id,inserted["id"],now()))
         else:
             c.execute("UPDATE items SET title=?,price=?,image=?,url=?,status=?,last_seen=? WHERE search_id=? AND platform=? AND source_id=?",(item["title"],item.get("price"),item.get("image"),item["url"],item.get("status","unknown"),now(),search_id,item["platform"],item["source_id"]))
 
 
-async def refresh_search(search_id:int,suppress_email:bool=False):
-    with db() as c:
-        row=c.execute("SELECT * FROM searches WHERE id=?",(search_id,)).fetchone()
-    if not row:return
-    filters=json.loads(row["filters"])
-    for platform in json.loads(row["platforms"]):
+async def refresh_search_group(searches:list[dict[str,Any]],suppress_email:bool=False):
+    if not searches:return
+    first=searches[0]
+    filters=json.loads(first["filters"])
+    for platform in json.loads(first["platforms"]):
+        started=time.perf_counter()
         try:
-            results=await asyncio.to_thread(search_platform,platform,filters,row["sort"])
+            results=await asyncio.to_thread(search_platform,platform,filters,first["sort"])
+            log_api_metric(f"https://{platform.casefold()}.connector/search",(time.perf_counter()-started)*1000,200,metric_kind="connector")
             for item in results:
                 local_filters=filters
                 if platform=="Tradera":
@@ -1473,19 +1730,36 @@ async def refresh_search(search_id:int,suppress_email:bool=False):
                     if filters.get("conditions"): local_filters["conditions"]=[]
                     if filters.get("price_min") not in (None,""): local_filters["price_min"]=""
                     if filters.get("price_max") not in (None,""): local_filters["price_max"]=""
-                if matches(item,local_filters): record_item(search_id,item,not suppress_email)
+                if matches(item,local_filters):
+                    for search in searches:
+                        first_fetch=not float(search.get("last_poll") or 0)
+                        record_item(search["id"],item,not (suppress_email or first_fetch))
             with db() as c: c.execute("INSERT INTO connector_status VALUES(?,?,?,?) ON CONFLICT(platform) DO UPDATE SET state=excluded.state,message=excluded.message,checked_at=excluded.checked_at",(platform,"connected" if results else "no_results","Anslutningen svarade utan fel.",now()))
         except RuntimeError as exc:
+            log_api_metric(f"https://{platform.casefold()}.connector/search",(time.perf_counter()-started)*1000,None,error_type="connector_error",metric_kind="connector")
             print("connector:",exc)
             with db() as c: c.execute("INSERT INTO connector_status VALUES(?,?,?,?) ON CONFLICT(platform) DO UPDATE SET state=excluded.state,message=excluded.message,checked_at=excluded.checked_at",(platform,"error",str(exc)[:500],now()))
-    if not suppress_email: await asyncio.to_thread(dispatch_email_outbox,search_id)
+    if not suppress_email:
+        for search in searches:
+            if float(search.get("last_poll") or 0): await asyncio.to_thread(dispatch_email_outbox,search["id"])
+
+
+async def refresh_search(search_id:int,suppress_email:bool=False):
+    with db() as c: row=c.execute("SELECT * FROM searches WHERE id=?",(search_id,)).fetchone()
+    if row: await refresh_search_group([dict(row)],suppress_email)
 
 
 def email_config():
     with db() as c:
-        row=c.execute("SELECT value FROM settings WHERE key='email'").fetchone()
+        row=c.execute("SELECT value FROM settings WHERE key='smtp_config'").fetchone()
+        legacy=c.execute("SELECT value FROM settings WHERE key='email'").fetchone()
     if row:
         try: config=json.loads(fernet().decrypt(row[0].encode()).decode())
+        except (InvalidToken,ValueError): config={}
+    elif legacy:
+        try:
+            old=json.loads(fernet().decrypt(legacy[0].encode()).decode())
+            config={"host":old.get("smtp_host","smtp.gmail.com"),"port":old.get("smtp_port",465),"username":old.get("sender",""),"sender":old.get("sender",""),"security":old.get("security","ssl")}
         except (InvalidToken,ValueError): config={}
     else: config={}
     config["password_configured"]=bool(get_secret("SMTP_PASSWORD"))
@@ -1494,10 +1768,10 @@ def email_config():
 
 def send_email(recipient:str,subject:str,body:str):
     conf=email_config()
-    host=conf.get("smtp_host","smtp.gmail.com").strip(); port=int(conf.get("smtp_port",465))
-    username=conf.get("sender","").strip(); password=get_secret("SMTP_PASSWORD") or ""
+    host=conf.get("host","").strip(); port=int(conf.get("port",587))
+    username=conf.get("username","").strip(); password=get_secret("SMTP_PASSWORD") or ""
     sender=conf.get("sender","").strip()
-    if not host or not sender: raise RuntimeError("Ange SMTP-server och avsändaradress i Inställningar.")
+    if not host or not sender: raise RuntimeError("Administratören måste konfigurera SMTP-server och avsändaradress.")
     msg=EmailMessage(); msg["Subject"]=subject; msg["From"]=sender; msg["To"]=recipient; msg.set_content(body)
     mode=conf.get("security","ssl")
     if mode=="ssl":
@@ -1514,10 +1788,10 @@ def send_email(recipient:str,subject:str,body:str):
 
 def dispatch_email_outbox(search_id:int):
     conf=email_config()
-    if not conf.get("recipient") or not conf.get("sender") or not conf.get("password_configured"): return
     with db() as c:
-        search=c.execute("SELECT name,email_notifications_enabled FROM searches WHERE id=?",(search_id,)).fetchone()
-        if not search or not search["email_notifications_enabled"]: return
+        search=c.execute("SELECT s.name,s.email_notifications_enabled,u.email FROM searches s JOIN app_users u ON u.id=s.user_id WHERE s.id=?",(search_id,)).fetchone()
+        if not search or not search["email_notifications_enabled"] or not search["email"]: return
+        if not conf.get("sender") or (conf.get("username") and not conf.get("password_configured")): return
         rows=c.execute("SELECT o.id,i.title,i.price,i.platform,i.url FROM email_outbox o JOIN items i ON i.id=o.item_id WHERE o.search_id=? AND o.sent_at IS NULL ORDER BY o.id LIMIT 100",(search_id,)).fetchall()
     if not rows:return
     lines=[f"Nya annonser för bevakningen {search['name']}:",""]
@@ -1525,7 +1799,7 @@ def dispatch_email_outbox(search_id:int):
         price="Pris saknas" if row["price"] is None else f"{row['price']:g} kr"
         lines.extend([f"{row['title']} — {price} ({row['platform']})",row["url"],""])
     try:
-        send_email(conf["recipient"],f"{len(rows)} nya annonser: {search['name']}","\n".join(lines))
+        send_email(search["email"],f"{len(rows)} nya annonser: {search['name']}","\n".join(lines))
     except Exception as exc:
         with db() as c:
             for row in rows:c.execute("UPDATE email_outbox SET attempts=attempts+1,last_error=? WHERE id=?",(str(exc)[:500],row["id"]))
@@ -1536,16 +1810,31 @@ def dispatch_email_outbox(search_id:int):
 
 
 async def scheduler():
+    global LAST_METRIC_PRUNE
     while True:
         try:
-            with db() as c: rows=[dict(r) for r in c.execute("SELECT id,interval_seconds,last_poll FROM searches")]
+            with db() as c:
+                rows=[dict(r) for r in c.execute("SELECT s.*,u.min_interval_seconds FROM searches s JOIN app_users u ON u.id=s.user_id WHERE u.is_active=1")]
             stamp=datetime.now(timezone.utc).timestamp()
+            if stamp-LAST_METRIC_PRUNE>3600:
+                with db() as c: c.execute("DELETE FROM api_request_metrics WHERE checked_at<?",((datetime.now(timezone.utc)-timedelta(days=30)).isoformat(),))
+                LAST_METRIC_PRUNE=stamp
+            groups={}
             for row in rows:
-                if stamp-row["last_poll"] >= row["interval_seconds"]:
-                    await refresh_search(row["id"])
-                    with db() as c: c.execute("UPDATE searches SET last_poll=? WHERE id=?",(stamp,row["id"]))
+                interval=max(int(row["interval_seconds"]),int(row["min_interval_seconds"]))
+                signature=json.dumps({"filters":json.loads(row["filters"]),"platforms":json.loads(row["platforms"]),"sort":row["sort"]},sort_keys=True,separators=(",",":"))
+                fingerprint=hashlib.sha256(signature.encode()).hexdigest()
+                # Stable phase spreads distinct work but aligns identical queries across accounts.
+                phase=int(fingerprint[:8],16)%max(1,interval)
+                last_poll=float(row["last_poll"] or 0)
+                due=(stamp-last_poll>=interval) if last_poll else (int(stamp)%interval>=phase)
+                if due: groups.setdefault((fingerprint,interval),[]).append(row)
+            for group in groups.values():
+                await refresh_search_group(group)
+                with db() as c:
+                    for row in group: c.execute("UPDATE searches SET last_poll=? WHERE id=?",(stamp,row["id"]))
         except Exception as e: print("scheduler:",e)
-        await asyncio.sleep(max(15,int(os.getenv("POLL_INTERVAL_SECONDS","60"))))
+        await asyncio.sleep(max(5,int(os.getenv("POLL_INTERVAL_SECONDS","5"))))
 
 
 @asynccontextmanager
@@ -1560,36 +1849,67 @@ app=FastAPI(title="Market search",lifespan=lifespan)
 app.mount("/static",StaticFiles(directory=ROOT/"static"),name="static")
 templates=Jinja2Templates(directory=ROOT/"templates")
 
+@app.post("/api/auth/login")
+def login(payload:dict[str,Any],response:Response):
+    code=str(payload.get("code", "")).strip()
+    if not code or len(code)>300: raise HTTPException(401,"Koden är felaktig eller kontot är avstängt.")
+    with db() as c:
+        user=c.execute("SELECT id,is_active FROM app_users WHERE code_hash=?",(code_digest(code),)).fetchone()
+        if not user or not user["is_active"]: raise HTTPException(401,"Koden är felaktig eller kontot är avstängt.")
+        token=secrets.token_urlsafe(32)
+        expires=datetime.now(timezone.utc)+timedelta(days=30)
+        c.execute("INSERT INTO user_sessions(token_hash,user_id,expires_at,created_at) VALUES(?,?,?,?)",
+            (session_digest(token),user["id"],expires.isoformat(),now()))
+    response.set_cookie("market_session",token,max_age=30*86400,httponly=True,secure=login_cookie_secure(),samesite="lax",path="/")
+    return {"ok":True}
+
+
+@app.post("/api/auth/logout")
+def logout(request:Request,response:Response):
+    token=request.cookies.get("market_session","")
+    if token:
+        with db() as c: c.execute("DELETE FROM user_sessions WHERE token_hash=?",(session_digest(token),))
+    response.delete_cookie("market_session",path="/",secure=login_cookie_secure(),httponly=True,samesite="lax")
+    return {"ok":True}
+
+
+@app.get("/api/auth/me")
+def who_am_i(user=Depends(require_user)):
+    return user
+
+
 @app.get("/",response_class=HTMLResponse)
 def home(request:Request):
-    with db() as c: searches=[dict(r) for r in c.execute("SELECT * FROM searches ORDER BY id")]
-    for s in searches:
-        s["filters"]=json.loads(s["filters"])
-        with db() as c: item=c.execute("SELECT * FROM items WHERE search_id=? AND status!='sold' ORDER BY first_seen DESC LIMIT 1",(s["id"],)).fetchone()
-        s["preview"]=dict(item) if item else None
-    return templates.TemplateResponse(request,"index.html",{"searches":searches,"platforms":PLATFORMS,"sellpy_defaults":{"application_id":sellpy_default("SELLPY_ALGOLIA_APP_ID"),"search_key":sellpy_default("SELLPY_ALGOLIA_SEARCH_KEY")},"grailed_defaults":{"application_id":grailed_default("GRAILED_ALGOLIA_APP_ID"),"search_key":grailed_default("GRAILED_ALGOLIA_SEARCH_KEY")},"tradera_ready":bool(os.getenv("TRADERA_APP_ID") and os.getenv("TRADERA_APP_KEY"))})
+    user=current_user(request)
+    return templates.TemplateResponse(request,"index.html",{"current_user":user,"platforms":PLATFORMS,"sellpy_defaults":{"application_id":sellpy_default("SELLPY_ALGOLIA_APP_ID"),"search_key":sellpy_default("SELLPY_ALGOLIA_SEARCH_KEY")},"grailed_defaults":{"application_id":grailed_default("GRAILED_ALGOLIA_APP_ID"),"search_key":grailed_default("GRAILED_ALGOLIA_SEARCH_KEY")},"tradera_ready":bool(os.getenv("TRADERA_APP_ID") and os.getenv("TRADERA_APP_KEY"))})
 
 @app.get("/api/searches")
-def list_searches():
-    with db() as c:return [dict(r) for r in c.execute("SELECT * FROM searches ORDER BY id")]
+def list_searches(user=Depends(require_user)):
+    with db() as c:return [dict(r) for r in c.execute("SELECT * FROM searches WHERE user_id=? ORDER BY id",(user["id"],))]
 
 @app.delete("/api/searches/{sid}")
-def delete_search(sid:int):
+def delete_search(sid:int,user=Depends(require_user)):
     with db() as c:
-        exists=c.execute("SELECT 1 FROM searches WHERE id=?",(sid,)).fetchone()
-        if not exists: raise HTTPException(404,"Bevakningen hittades inte")
+        owner_search(sid,user["id"])
+        c.execute("DELETE FROM email_outbox WHERE search_id=?",(sid,))
         c.execute("DELETE FROM items WHERE search_id=?",(sid,))
         c.execute("DELETE FROM searches WHERE id=?",(sid,))
     return {"ok":True}
 
 @app.post("/api/searches")
-async def create_search(payload:dict[str,Any]):
-    name=payload.get("name","Ny bevakning").strip()[:80]
+async def create_search(payload:dict[str,Any],user=Depends(require_user)):
+    name=str(payload.get("name","Ny bevakning")).strip()[:80]
     if not name: raise HTTPException(400,"Namn krävs")
+    with db() as c:
+        count=c.execute("SELECT COUNT(*) AS n FROM searches WHERE user_id=?",(user["id"],)).fetchone()["n"]
+    if count>=user["max_searches"]: raise HTTPException(403,"Du har nått maxantalet bevakningar för kontot.")
     with db() as c:
         row=c.execute("SELECT value FROM settings WHERE key='general'").fetchone()
     defaults=GENERAL_DEFAULTS | (json.loads(row[0]) if row else {})
-    interval=max(15,min(86400,int(payload.get("interval_seconds",defaults["default_interval_seconds"]))))
+    try:
+        requested_interval=int(payload.get("interval_seconds",max(300,int(defaults["default_interval_seconds"]))))
+        interval=max(user["min_interval_seconds"],min(86400,requested_interval))
+    except (TypeError,ValueError): raise HTTPException(400,"Ogiltigt uppdateringsintervall")
     markets=payload.get("markets",list(PLATFORM_TO_MARKET.values()))
     selected_platforms=list(dict.fromkeys(MARKET_TO_PLATFORM.get(str(m).casefold()) for m in markets if MARKET_TO_PLATFORM.get(str(m).casefold())))
     if not selected_platforms and "markets" in payload:
@@ -1597,14 +1917,12 @@ async def create_search(payload:dict[str,Any]):
     if not selected_platforms:
         selected_platforms=payload.get("platforms",["Vinted"])
     with db() as c:
-        cur=c.execute("INSERT INTO searches(name,filters,platforms,markets,sort,interval_seconds,email_notifications_enabled,created_at) VALUES(?,?,?,?,?,?,?,?)",(name,json.dumps(payload.get("filters",{})),json.dumps(selected_platforms),json.dumps(markets),payload.get("sort","newest"),interval,int(bool(payload.get("email_notifications_enabled",True))),now()))
-        sid=cur.lastrowid
-    await refresh_search(sid,suppress_email=True)
-    return {"id":sid}
+        row=c.execute("INSERT INTO searches(user_id,name,filters,platforms,markets,sort,interval_seconds,email_notifications_enabled,created_at) VALUES(?,?,?,?,?,?,?,?,?) RETURNING id",(user["id"],name,json.dumps(payload.get("filters",{})),json.dumps(selected_platforms),json.dumps(markets),payload.get("sort","newest"),interval,int(bool(payload.get("email_notifications_enabled",True))),now())).fetchone()
+    return {"id":row["id"],"queued":True}
 
 
 @app.put("/api/searches/{sid}")
-async def edit_search(sid:int,payload:dict[str,Any]):
+async def edit_search(sid:int,payload:dict[str,Any],user=Depends(require_user)):
     raw_name=payload.get("name","Ny bevakning")
     name=str(raw_name).strip()[:80]
     if not name: raise HTTPException(400,"Namn krävs")
@@ -1613,40 +1931,40 @@ async def edit_search(sid:int,payload:dict[str,Any]):
     if not selected_platforms: raise HTTPException(400,"Välj minst en marknad")
     sort=payload.get("sort","newest")
     if sort not in {"newest","cheapest","expensive"}: raise HTTPException(400,"Ogiltig sortering")
-    try: interval=max(15,min(86400,int(payload.get("interval_seconds",60))))
+    try: interval=max(user["min_interval_seconds"],min(86400,int(payload.get("interval_seconds",300))))
     except (TypeError,ValueError): raise HTTPException(400,"Ogiltigt uppdateringsintervall")
     with db() as c:
-        exists=c.execute("SELECT 1 FROM searches WHERE id=?",(sid,)).fetchone()
-        if not exists: raise HTTPException(404,"Bevakningen hittades inte")
+        owner_search(sid,user["id"])
         c.execute("UPDATE searches SET name=?,filters=?,platforms=?,markets=?,sort=?,interval_seconds=?,email_notifications_enabled=?,last_poll=0 WHERE id=?",(name,json.dumps(payload.get("filters",{})),json.dumps(selected_platforms),json.dumps(markets),sort,interval,int(bool(payload.get("email_notifications_enabled",True))),sid))
-    await refresh_search(sid,suppress_email=True)
-    return {"id":sid,"updated":True}
+    return {"id":sid,"updated":True,"queued":True}
 
 @app.get("/api/searches/{sid}/items")
-def search_items(sid:int, sort:str|None=None):
+def search_items(sid:int, sort:str|None=None,user=Depends(require_user)):
     with db() as c:
-        s=c.execute("SELECT sort FROM searches WHERE id=?",(sid,)).fetchone()
-        if not s: raise HTTPException(404,"Bevakningen hittades inte")
+        s=owner_search(sid,user["id"])
         order={"newest":"first_seen DESC","cheapest":"price ASC","expensive":"price DESC"}.get(sort or s["sort"],"first_seen DESC")
         return [dict(r) for r in c.execute(f"SELECT * FROM items WHERE search_id=? AND status!='sold' ORDER BY {order}",(sid,))]
 
 @app.patch("/api/searches/{sid}/settings")
-def update_search_settings(sid:int,payload:dict[str,Any]):
-    interval=max(15,min(86400,int(payload.get("interval_seconds",60))))
+def update_search_settings(sid:int,payload:dict[str,Any],user=Depends(require_user)):
+    try: interval=max(user["min_interval_seconds"],min(86400,int(payload.get("interval_seconds",300))))
+    except (TypeError,ValueError): raise HTTPException(400,"Ogiltigt uppdateringsintervall")
     sort=payload.get("sort","newest")
     if sort not in {"newest","cheapest","expensive"}: raise HTTPException(400,"Ogiltig sortering")
     with db() as c:
-        cur=c.execute("UPDATE searches SET interval_seconds=?,sort=? WHERE id=?",(interval,sort,sid))
+        owner_search(sid,user["id"])
+        cur=c.execute("UPDATE searches SET interval_seconds=?,sort=? WHERE id=? AND user_id=?",(interval,sort,sid,user["id"]))
         if not cur.rowcount: raise HTTPException(404,"Bevakningen hittades inte")
     return {"ok":True}
 
 @app.post("/api/searches/{sid}/refresh")
-async def refresh(sid:int):
+async def refresh(sid:int,user=Depends(require_user)):
+    owner_search(sid,user["id"])
     await refresh_search(sid); return {"ok":True}
 
 
 @app.get("/api/vinted/filter-options")
-def vinted_filter_options_api(query:str="",categories:str=""):
+def vinted_filter_options_api(query:str="",categories:str="",user=Depends(require_user)):
     try:
         selected=[x.strip() for x in categories.split("||") if x.strip()]
         return vinted_filter_payload(query[:160],selected)
@@ -1655,7 +1973,7 @@ def vinted_filter_options_api(query:str="",categories:str=""):
 
 
 @app.get("/api/market-filter-options")
-def market_filter_options_api(markets:str="",query:str="",categories:str=""):
+def market_filter_options_api(markets:str="",query:str="",categories:str="",user=Depends(require_user)):
     selected={x.strip().casefold() for x in markets.split("||") if x.strip()}
     platforms={"vinted sverige":"Vinted","plick sverige":"Plick","sellpy sverige":"Sellpy","tradera sverige":"Tradera","depop":"Depop","grailed":"Grailed","ekvinta":"Ekvinta","ekvinta eu":"Ekvinta"}
     wanted={platforms[x] for x in selected if x in platforms}
@@ -1732,7 +2050,7 @@ def market_filter_options_api(markets:str="",query:str="",categories:str=""):
         raise HTTPException(502,str(exc)) from exc
 
 @app.get("/api/status")
-def status():
+def status(user=Depends(require_user)):
     configured=bool((get_secret("TRADERA_APP_ID") or os.getenv("TRADERA_APP_ID")) and (get_secret("TRADERA_APP_KEY") or os.getenv("TRADERA_APP_KEY")))
     states={}
     for p in PLATFORMS:
@@ -1747,59 +2065,199 @@ def status():
             prefix=PLATFORM_KEYS[p]
             states[p]="configured (custom feed)" if secret_or_env(f"{prefix}_FEED_URL") else "requires a JSON API/feed endpoint"
         else: states[p]="no connector available"
-    with db() as c: errors={r["platform"]:r["message"] for r in c.execute("SELECT platform,message FROM connector_status WHERE state='error'")}
-    return {"tradera_configured":configured,"platforms":states,"errors":errors}
+    return {"tradera_configured":configured,"platforms":states}
+
+
+@app.get("/api/admin/api-status")
+def admin_api_status(user=Depends(require_admin)):
+    providers=list(dict.fromkeys([*PLATFORMS,"Frankfurter"]))
+    results=[]
+    day_ago=(datetime.now(timezone.utc)-timedelta(days=1)).isoformat()
+    minute_ago=(datetime.now(timezone.utc)-timedelta(minutes=1)).isoformat()
+    with db() as c:
+        known=c.execute("SELECT DISTINCT platform FROM api_request_metrics").fetchall()
+        providers=list(dict.fromkeys([*providers,*[r[0] for r in known]]))
+        for platform in providers:
+            stats=c.execute("""SELECT SUM(CASE WHEN metric_kind='http' THEN 1 ELSE 0 END) AS total,
+                AVG(CASE WHEN metric_kind='connector' THEN duration_ms END) AS avg_ms,
+                SUM(CASE WHEN metric_kind='http' AND error_type IS NOT NULL THEN 1 ELSE 0 END) AS errors,
+                SUM(CASE WHEN metric_kind='http' AND (status_code=429 OR error_type IN ('rate_limit','quota_error')) THEN 1 ELSE 0 END) AS limits
+                FROM api_request_metrics WHERE platform=? AND checked_at>=?""",(platform,day_ago)).fetchone()
+            rpm=c.execute("SELECT COUNT(*) AS n FROM api_request_metrics WHERE platform=? AND metric_kind='http' AND checked_at>=?",(platform,minute_ago)).fetchone()["n"]
+            latest=c.execute("SELECT duration_ms,status_code,error_type,limit_value,remaining_value,retry_after,checked_at,endpoint FROM api_request_metrics WHERE platform=? AND metric_kind='connector' ORDER BY id DESC LIMIT 1",(platform,)).fetchone()
+            latest_request=c.execute("SELECT duration_ms,status_code,error_type,limit_value,remaining_value,retry_after,checked_at,endpoint FROM api_request_metrics WHERE platform=? AND metric_kind='http' ORDER BY id DESC LIMIT 1",(platform,)).fetchone()
+            limit=c.execute("SELECT requests_per_minute,requests_per_day,slow_threshold_ms FROM api_limits WHERE platform=?",(platform,)).fetchone()
+            rpm_limit=limit["requests_per_minute"] if limit else None
+            day_limit=limit["requests_per_day"] if limit else None
+            slow=limit["slow_threshold_ms"] if limit else 5000
+            errors=int(stats["errors"] or 0); limit_errors=int(stats["limits"] or 0)
+            total=int(stats["total"] or 0)
+            state="unmätt" if not latest else "ok"
+            if latest and (latest["error_type"] or (latest["status_code"] or 0)>=400): state="fel"
+            if latest and latest["duration_ms"]>=slow: state="långsam"
+            if (rpm_limit and rpm>rpm_limit) or (day_limit and total>day_limit): state="gräns överskriden"
+            elif limit_errors: state="kvotfel senaste dygnet" if not latest_request or latest_request["error_type"] not in ("rate_limit","quota_error") else "gräns överskriden"
+            results.append({"platform":platform,"state":state,"calls_24h":total,"calls_per_minute":rpm,
+                "requests_per_minute_limit":rpm_limit,"requests_per_day_limit":day_limit,
+                "rpm_exceeded":bool(rpm_limit and rpm>rpm_limit),"daily_exceeded":bool(day_limit and total>day_limit),
+                "average_ms_24h":round(float(stats["avg_ms"] or 0),1),"errors_24h":errors,"rate_limit_errors_24h":limit_errors,
+                "slow_threshold_ms":slow,"last":dict(latest) if latest else None,"last_request":dict(latest_request) if latest_request else None})
+    return {"providers":results}
+
+
+@app.put("/api/admin/api-limits")
+def set_api_limit(payload:dict[str,Any],user=Depends(require_admin)):
+    platform=str(payload.get("platform","")).strip()
+    if platform not in {*PLATFORMS,"Frankfurter"}: raise HTTPException(400,"Okänd API-källa.")
+    def optional_limit(name):
+        value=payload.get(name)
+        if value in (None,""): return None
+        try: value=int(value)
+        except (TypeError,ValueError): raise HTTPException(400,"Anropsgränsen måste vara ett heltal.")
+        if value<1 or value>10_000_000: raise HTTPException(400,"Anropsgränsen ligger utanför tillåtet intervall.")
+        return value
+    rpm=optional_limit("requests_per_minute"); daily=optional_limit("requests_per_day")
+    try: slow=max(100,min(120_000,int(payload.get("slow_threshold_ms",5000))))
+    except (TypeError,ValueError): raise HTTPException(400,"Ogiltig svarstidsgräns.")
+    with db() as c:
+        c.execute("INSERT INTO api_limits(platform,requests_per_minute,requests_per_day,slow_threshold_ms) VALUES(?,?,?,?) ON CONFLICT(platform) DO UPDATE SET requests_per_minute=excluded.requests_per_minute,requests_per_day=excluded.requests_per_day,slow_threshold_ms=excluded.slow_threshold_ms",(platform,rpm,daily,slow))
+    return {"ok":True}
+
+
+@app.get("/api/admin/users")
+def admin_users(user=Depends(require_admin)):
+    with db() as c:
+        rows=c.execute("""SELECT u.id,u.display_name,u.email,u.is_admin,u.is_active,u.min_interval_seconds,u.max_searches,u.created_at,
+            (SELECT COUNT(*) FROM searches s WHERE s.user_id=u.id) AS search_count
+            FROM app_users u ORDER BY u.is_admin DESC,u.id""").fetchall()
+    return [dict(row) for row in rows]
+
+
+@app.post("/api/admin/users")
+def create_user(payload:dict[str,Any],user=Depends(require_admin)):
+    name=str(payload.get("display_name","")).strip()[:80]
+    email=str(payload.get("email","")).strip()
+    try:
+        minimum=max(60,min(86400,int(payload.get("min_interval_seconds",300))))
+        maximum=max(0,min(10000,int(payload.get("max_searches",3))))
+    except (TypeError,ValueError): raise HTTPException(400,"Ogiltiga kontogränser.")
+    if not name: raise HTTPException(400,"Kontonamn krävs.")
+    if email and ("@" not in email or "." not in email.rsplit("@",1)[-1]): raise HTTPException(400,"Ogiltig e-postadress.")
+    code=secrets.token_urlsafe(24)
+    with db() as c:
+        row=c.execute("INSERT INTO app_users(code_hash,display_name,email,min_interval_seconds,max_searches,created_at) VALUES(?,?,?,?,?,?) RETURNING id",(code_digest(code),name,email,minimum,maximum,now())).fetchone()
+    return {"id":row["id"],"code":code,"message":"Visa koden nu och spara den säkert; den visas inte igen."}
+
+
+@app.patch("/api/admin/users/{user_id}")
+def update_user(user_id:int,payload:dict[str,Any],user=Depends(require_admin)):
+    with db() as c:
+        target=c.execute("SELECT * FROM app_users WHERE id=?",(user_id,)).fetchone()
+        if not target: raise HTTPException(404,"Kontot hittades inte.")
+        name=str(payload.get("display_name",target["display_name"])).strip()[:80]
+        email=str(payload.get("email",target["email"])).strip()
+        try:
+            minimum=max(60,min(86400,int(payload.get("min_interval_seconds",target["min_interval_seconds"]))))
+            maximum=max(0,min(10000,int(payload.get("max_searches",target["max_searches"]))))
+        except (TypeError,ValueError): raise HTTPException(400,"Ogiltiga kontogränser.")
+        active=int(bool(payload.get("is_active",target["is_active"])))
+        if not name: raise HTTPException(400,"Kontonamn krävs.")
+        if email and ("@" not in email or "." not in email.rsplit("@",1)[-1]): raise HTTPException(400,"Ogiltig e-postadress.")
+        if target["is_admin"] and not active: raise HTTPException(400,"Admin-kontot kan inte stängas av här.")
+        c.execute("UPDATE app_users SET display_name=?,email=?,min_interval_seconds=?,max_searches=?,is_active=? WHERE id=?",(name,email,minimum,maximum,active,user_id))
+        if not active: c.execute("DELETE FROM user_sessions WHERE user_id=?",(user_id,))
+    return {"ok":True}
+
+
+@app.post("/api/admin/users/{user_id}/reset-code")
+def reset_user_code(user_id:int,user=Depends(require_admin)):
+    code=secrets.token_urlsafe(24)
+    with db() as c:
+        row=c.execute("SELECT is_admin FROM app_users WHERE id=?",(user_id,)).fetchone()
+        if not row: raise HTTPException(404,"Kontot hittades inte.")
+        c.execute("UPDATE app_users SET code_hash=? WHERE id=?",(code_digest(code),user_id))
+        c.execute("DELETE FROM user_sessions WHERE user_id=?",(user_id,))
+    return {"code":code,"message":"Den gamla koden har återkallats; den nya visas bara nu."}
+
+
+@app.get("/api/admin/smtp")
+def get_smtp_settings(user=Depends(require_admin)):
+    conf=email_config()
+    return {k:conf.get(k) for k in ("host","port","username","sender","security","password_configured")}
+
+
+@app.put("/api/admin/smtp")
+def save_smtp_settings(payload:dict[str,Any],user=Depends(require_admin)):
+    host=str(payload.get("host","")).strip()[:255]
+    sender=str(payload.get("sender","")).strip()[:255]
+    username=str(payload.get("username","")).strip()[:255]
+    security=str(payload.get("security","starttls")).strip().lower()
+    try: port=int(payload.get("port",587))
+    except (TypeError,ValueError): raise HTTPException(400,"Ogiltig SMTP-port.")
+    if not host or not sender or "@" not in sender or not 1<=port<=65535: raise HTTPException(400,"Ange server, giltig port och avsändaradress.")
+    if security not in {"ssl","starttls","none"}: raise HTTPException(400,"Välj SSL, STARTTLS eller ingen kryptering.")
+    old=email_config()
+    config={"host":host,"port":port,"username":username,"sender":sender,"security":security}
+    encrypted=fernet().encrypt(json.dumps(config).encode()).decode()
+    with db() as c:
+        c.execute("INSERT INTO settings(key,value) VALUES('smtp_config',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",(encrypted,))
+        password=str(payload.get("password","")).strip()
+        if password:
+            secret=fernet().encrypt(password.encode()).decode()
+            c.execute("INSERT INTO settings(key,value) VALUES('secret:SMTP_PASSWORD',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",(secret,))
+        elif not old.get("password_configured") and username:
+            raise HTTPException(400,"SMTP-lösenord krävs när användarnamn är angivet.")
+    return get_smtp_settings(user)
+
+
+@app.post("/api/admin/smtp/test")
+def test_smtp(user=Depends(require_admin)):
+    if not user["email"]: raise HTTPException(400,"Lägg till en mottagaradress på adminkontot först.")
+    conf=email_config()
+    if not conf.get("sender") or (conf.get("username") and not conf.get("password_configured")):
+        raise HTTPException(400,"Spara SMTP-inställningar och inloggning först.")
+    try: send_email(user["email"],"Testmejl från Market search","SMTP-anslutningen fungerar.")
+    except Exception as exc: raise HTTPException(502,f"Testmejlet kunde inte skickas: {str(exc)[:200]}")
+    return {"ok":True,"message":"Testmejlet skickades till adminkontots adress."}
 
 
 @app.get("/api/settings")
-def read_settings():
+def read_settings(user=Depends(require_user)):
     with db() as c:
         row = c.execute("SELECT value FROM settings WHERE key='general'").fetchone()
-        configured = {r[0] for r in c.execute("SELECT key FROM settings WHERE key LIKE 'secret:%' AND key!='secret:SMTP_PASSWORD'")}
+        configured={r[0].removeprefix("secret:") for r in c.execute("SELECT key FROM settings WHERE key LIKE 'secret:%' AND key!='secret:SMTP_PASSWORD'").fetchall()} if user["is_admin"] else set()
     general = GENERAL_DEFAULTS | (json.loads(row[0]) if row else {})
-    email=email_config()
-    return {"general": general, "configured_keys": [key.removeprefix("secret:") for key in configured],"email":email}
+    return {"general":general,"email":{"recipient":user["email"],"smtp_configured":bool(email_config().get("sender"))},"user":user,"configured_keys":sorted(configured)}
 
 
 @app.put("/api/settings/email")
-def save_email_settings(payload:dict[str,Any]):
+def save_email_settings(payload:dict[str,Any],user=Depends(require_user)):
     recipient=str(payload.get("recipient","")).strip()
     if recipient and ("@" not in recipient or "." not in recipient.rsplit("@",1)[-1]):
         raise HTTPException(400,"Ange en giltig e-postadress.")
-    sender=str(payload.get("sender","")).strip()
-    if sender and ("@" not in sender or "." not in sender.rsplit("@",1)[-1]):
-        raise HTTPException(400,"Ange en giltig Gmail-adress som avsändare.")
-    config={"recipient":recipient,"smtp_host":"smtp.gmail.com","smtp_port":465,"smtp_username":sender,"sender":sender,"security":"ssl"}
-    with db() as c:
-        encrypted_config=fernet().encrypt(json.dumps(config).encode()).decode()
-        c.execute("INSERT INTO settings(key,value) VALUES('email',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",(encrypted_config,))
-        c.execute("DELETE FROM settings WHERE key IN ('email_verified','email_verification_hash','email_verification_expires')")
-        secret=str(payload.get("smtp_password","")).strip()
-        if secret:
-            encrypted=fernet().encrypt(secret.encode()).decode()
-            c.execute("INSERT INTO settings(key,value) VALUES('secret:SMTP_PASSWORD',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",(encrypted,))
-    return read_settings()
+    with db() as c: c.execute("UPDATE app_users SET email=? WHERE id=?",(recipient,user["id"]))
+    return {"email":{"recipient":recipient,"smtp_configured":bool(email_config().get("sender"))}}
 
 
 @app.post("/api/settings/email/test")
-def send_email_test():
+def send_email_test(user=Depends(require_user)):
     config=email_config()
-    if not config.get("recipient") or not config.get("sender") or not config.get("password_configured"):
-        raise HTTPException(400,"Spara mottagaradress, Gmail-adress och Gmail-applösenord först.")
+    if not user["email"] or not config.get("sender") or (config.get("username") and not config.get("password_configured")):
+        raise HTTPException(400,"Lägg till din mottagaradress och kontrollera att admin konfigurerat SMTP.")
     try:
-        send_email(config["recipient"],"Testmejl från Market search","Det här testmejlet visar att Market search kan skicka till den här adressen. Du behöver inte klicka på någon länk.")
+        send_email(user["email"],"Testmejl från Market search","Det här testmejlet visar att Market search kan skicka till den här adressen.")
     except Exception as exc:
         raise HTTPException(502,f"Testmejlet kunde inte skickas: {str(exc)[:250]}")
-    return {"ok":True,"message":"Testmejlet skickades. Kontrollera inkorgen och skräpposten; ingen länk behöver öppnas."}
+    return {"ok":True,"message":"Testmejlet skickades. Kontrollera inkorgen och skräpposten."}
 
 
 @app.put("/api/settings/general")
-def save_general(payload: dict[str, Any]):
+def save_general(payload: dict[str, Any],user=Depends(require_admin)):
     theme = payload.get("theme", "dark")
     if theme not in {"dark", "light"}:
         raise HTTPException(400, "Ogiltigt tema")
     try:
-        interval = max(15, min(86400, int(payload.get("default_interval_seconds", 60))))
+        interval = max(300, min(86400, int(payload.get("default_interval_seconds", 300))))
     except (TypeError, ValueError):
         raise HTTPException(400, "Ogiltigt uppdateringsintervall")
     values = {"theme": theme, "default_interval_seconds": interval}
@@ -1809,7 +2267,7 @@ def save_general(payload: dict[str, Any]):
 
 
 @app.put("/api/settings/keys")
-def save_api_keys(payload: dict[str, Any]):
+def save_api_keys(payload: dict[str, Any],user=Depends(require_admin)):
     allowed = {"TRADERA_APP_ID", "TRADERA_APP_KEY", "SELLPY_ALGOLIA_APP_ID", "SELLPY_ALGOLIA_SEARCH_KEY", "GRAILED_ALGOLIA_APP_ID", "GRAILED_ALGOLIA_SEARCH_KEY"} | {f"{prefix}_{suffix}" for prefix in PLATFORM_KEYS.values() for suffix in ("API_KEY","FEED_URL")}
     cipher = fernet()
     with db() as c:
@@ -1820,14 +2278,14 @@ def save_api_keys(payload: dict[str, Any]):
             if value:
                 encrypted = cipher.encrypt(value.encode()).decode()
                 c.execute("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (f"secret:{name}", encrypted))
-    return read_settings()
+    return {"ok":True}
 
 
 @app.delete("/api/settings/keys/{name}")
-def delete_api_key(name: str):
+def delete_api_key(name: str,user=Depends(require_admin)):
     allowed = {"TRADERA_APP_ID", "TRADERA_APP_KEY", "SELLPY_ALGOLIA_APP_ID", "SELLPY_ALGOLIA_SEARCH_KEY", "GRAILED_ALGOLIA_APP_ID", "GRAILED_ALGOLIA_SEARCH_KEY"} | {f"{prefix}_{suffix}" for prefix in PLATFORM_KEYS.values() for suffix in ("API_KEY","FEED_URL")}
     if name not in allowed:
         raise HTTPException(404, "Nyckeln hittades inte")
     with db() as c:
         c.execute("DELETE FROM settings WHERE key=?", (f"secret:{name}",))
-    return read_settings()
+    return {"ok":True}

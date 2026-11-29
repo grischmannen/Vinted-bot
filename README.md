@@ -1,33 +1,40 @@
 # Market search
 
-A Swedish, Docker-ready multi-market listing watcher. The app supports saved searches, multi-select criteria, market/platform selection, SEK display, result cards, and optional email alerts for newly discovered listings.
+En Docker-klar bevakningstjänst för annonser på flera marknadsplatser. Backend kör FastAPI; användare loggar in med engångskod, och varje användare ser bara sina egna bevakningar och annonser.
 
-## Run
+## Lokal körning
 
-1. Copy `.env.example` to `.env` and add a Tradera developer App ID and App Key from https://api.tradera.com/register.
-2. Run `docker compose up --build -d`.
-3. Open http://localhost:8000.
+1. Kopiera `.env.example` till `.env` och fyll i de API-nycklar du använder.
+2. Skapa starka, beständiga värden för `BOOTSTRAP_ADMIN_CODE` och `APP_ENCRYPTION_KEY`. Du kan skapa dem med `python -c "import secrets; print(secrets.token_urlsafe(32))"` respektive `python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"`. Spara dem säkert; byt inte krypteringsnyckel efter att hemligheter har sparats.
+3. Kör `docker compose up --build -d` och öppna http://localhost:8000.
+4. Logga in med `BOOTSTRAP_ADMIN_CODE`. Från adminpanelen skapar du användarkonton och delar ut deras engångskoder.
 
-The ⚙ settings panel has General, email, and API Keys sections. Theme and default refresh interval are saved in SQLite. API keys, SMTP credentials, and email settings are encrypted with Fernet before being stored; set `APP_ENCRYPTION_KEY` in `.env` if you want to manage the encryption key yourself. Otherwise, the app generates and persists one alongside the database. Tradera credentials saved in the panel override environment credentials; when absent, the app falls back to `TRADERA_APP_ID` and `TRADERA_APP_KEY`.
+Compose startar PostgreSQL med en persistent Docker-volym. För enklare lokal körning utan Docker kan appen också använda SQLite genom att lämna `DATABASE_URL` tom och ange `DATABASE_PATH`.
 
-Email alerts are optional. Enter the recipient email, Gmail sender address, and Gmail app password in Settings. SMTP is preset to smtp.gmail.com over SSL on port 465. A test email can be sent to check the recipient address; it requires no click-through verification and is not required for alerts. Enable email individually for each watch. The app batches newly discovered listings into one message per watch refresh and retries failed delivery from its SQLite outbox. The first fetch after creating or editing a watch is silent so existing catalog results do not arrive as alerts. Mail is sent only while the app is running. Google SMTP normally requires an app password, which requires 2-Step Verification; a regular Google account password is usually rejected.
+## Render / publik drift
 
-Vinted Sweden uses a live catalog integration. The app initializes a Swedish web session with `vinted-api-wrapper`, then reads the current catalog, filter facets, and listings from Vinted's Swedish API. It supports source sorting, category, brand, size, condition, color, material, keywords, and price filters; filter menus are populated from Vinted's own Swedish options. Vinted's API is undocumented and may change, so an update to the connector may be needed if its endpoints change. A custom JSON feed can override the built-in Vinted source.
+Använd PostgreSQL som separat persistent databas och konfigurera webbservicens `DATABASE_URL` med databasens interna anslutningsadress. Ange dessutom:
 
-Plick Sweden reads Plick's live `/produkter` search and its current category, size, and audience options. Sellpy Sweden queries the public Algolia catalog search configured by Sellpy's storefront. Its application ID and public search key are prefilled in Settings and can be changed there. Both sources return real listing IDs, prices, images, and product URLs; items not confirmed sold show “Status okänd”. A custom feed can override either built-in source.
+- `BOOTSTRAP_ADMIN_CODE`: lång slumpmässig engångskod för första admininloggningen. Ändra/ta bort den efter att första adminkontot skapats.
+- `APP_ENCRYPTION_KEY`: beständig Fernet-nyckel. Behåll samma värde vid omstarter och deploys; den krypterar API- och SMTP-hemligheter.
+- `COOKIE_SECURE=1`: krävs för säkra sessionscookies över HTTPS.
+- Valfritt `LOGIN_CODE_PEPPER`: separat beständig hemlighet för hashning av inloggningskoder.
+- `POLL_INTERVAL_SECONDS=5`: hur ofta schemaläggaren kontrollerar om en bevakning ska köras, inte hur ofta varje bevakning körs.
 
-Tradera uses its official REST API v4 advanced search endpoint. Grailed searches its public Algolia listing indexes and supports newest, price and facet filters. Depop can use API.SH's documented live search endpoint (requires the user's API.SH key) or a configured JSON feed. Ekvinta uses its public WooCommerce Store API at `/wp-json/wc/store/v1/products`; the connector reads product categories, brands, attributes and all pages, then maps its EUR prices and filters into the shared search. For supported sources, a custom JSON API/feed can override the built-in connector. Add the endpoint and optional key in Settings; responses must contain real listings, and the app never creates sample listings. URL templates support `{query}`, `{keywords}`, `{brands}`, `{category}`, `{size}`, `{condition}`, `{color}`, `{material}`, `{min_price}` and `{max_price}`. Responses may be a list or an object containing `items`, `results` or `listings`; each item needs `id`, `title` and `url`. Other common fields are normalized where available. Non-SEK prices are converted to SEK using Frankfurter's published reference rates, cached for one hour.
+Standardintervallet per bevakning är 5 minuter. Konton kan få en längre minsta uppdateringstid och en maxgräns för antal bevakningar. Olika sökningar fördelas över intervallet så att de inte startar samtidigt. Identiska filter, marknader, sortering och intervall kan dela en hämtning och resultatet kopieras till respektive användares bevakning.
 
-New searches select Vinted Sweden, Plick Sweden, Sellpy Sweden, Tradera, Depop, Grailed and Ekvinta by default; users can uncheck any source. Depop needs an API.SH key and Tradera needs developer credentials. Vestiaire Collective, Unmarket, Loopi, Nucha and Thrift+ are not currently offered because no working live connector is configured.
+Om befintlig SQLite-data ska flyttas kör du `scripts/migrate_sqlite_to_postgres.py` en gång från en miljö som når PostgreSQL. Använd samma `APP_ENCRYPTION_KEY` som databasen redan använder och sätt `DATABASE_PATH`, `DATABASE_URL` samt `BOOTSTRAP_ADMIN_CODE`. Importen vägrar skriva över en databas som redan innehåller bevakningar eller annonser. Sessioner flyttas inte, så alla loggar in igen.
 
-## Current limitations
+## Konton, e-post och API-observabilitet
 
-- Tradera developer credentials are required for live results. Some source APIs do not return listing fields needed for all filters; filters are applied at the source where supported and locally where listing data includes the field.
-- Live Vinted item status is not reliably exposed by the catalog API, so results show “Status okänd” until a source confirms an item is sold.
-- Plick does not expose every shared filter in its search form. It applies categories, sizes, and audience at the source; other selected attributes are matched against the returned listing text and fields.
-- Sellpy and Plick public search implementations may change, so their source adapters may need updates if their websites change.
-- Ekvinta is a shop catalog, not a peer-to-peer marketplace. Its public Store API returns currently published products, EUR prices and stock state; the connector converts prices to SEK and maps site attributes such as brand, waist, color, material and gender.
-- Depop's provider currently offers price sorting but not a newest sort, and its search is scoped to the US market. Each API.SH search request costs one credit.
-- The one-minute refresh interval is the default. A lower bound is enforced to avoid excessive polling.
-- Email requires working Gmail credentials; no mail service is bundled by default.
-- Listings whose sale state cannot be confirmed are marked “Status okänd”. Confirmed sold listings are excluded from results.
+Admin skapar konton, ändrar minsta uppdateringstid och bevakningskvot, pausar konton eller återställer en kod. Engångskoder visas bara när de skapas/återställs; användaren får en beständig inloggningscookie efter inloggning.
+
+Varje användare anger sin egen mottagaradress. Admin konfigurerar SMTP-server, port, säkerhet (SSL, STARTTLS eller ingen kryptering), avsändaradress och eventuella inloggningsuppgifter. Testmejl kan skickas från adminpanelen och användarens inställningar. Första hämtningen av en ny bevakning sparar befintliga annonser tyst, så de skickas inte som nyhetsmejl.
+
+Adminpanelen visar connectorns svarstid, senaste HTTP-svar, antal anrop, fel och kvotfel senaste dygnet. API:er skickar inte alltid tillbaka sina gränser; administratören kan ange kända anropsgränser och en gräns för långsam svarstid. Mätdata sparas i 30 dagar. HTTP-anrop genom appens `httpx`-klient instrumenteras automatiskt.
+
+API-nycklar och SMTP-lösenord krypteras i databasen med Fernet. Lägg Tradera-nycklar och övriga API-konfigurationer i admininställningarna eller miljövariabler. Konfigurera SMTP innan e-postnotiser aktiveras.
+
+## Källor
+
+Appen innehåller anslutningar för Vinted, Plick, Sellpy, Tradera, Depop, Grailed och Ekvinta. Källornas API:er, begränsningar och fält skiljer sig åt. Vissa filter hanteras lokalt när källan inte stöder dem. Annonser med okänd säljstatus markeras som `Status okänd`; bekräftat sålda annonser filtreras bort.
