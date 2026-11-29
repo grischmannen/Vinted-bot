@@ -1,10 +1,14 @@
 import asyncio
+import hashlib
 import json
 import os
+import secrets
+import smtplib
 import sqlite3
 import time
 import threading
 import unicodedata
+from email.message import EmailMessage
 from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -85,11 +89,15 @@ def db():
 def init_db():
     with db() as c:
         c.executescript("""
-        CREATE TABLE IF NOT EXISTS searches(id INTEGER PRIMARY KEY, name TEXT NOT NULL, filters TEXT NOT NULL, platforms TEXT NOT NULL, markets TEXT NOT NULL, sort TEXT NOT NULL DEFAULT 'newest', interval_seconds INTEGER NOT NULL DEFAULT 60, last_poll REAL NOT NULL DEFAULT 0, created_at TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS searches(id INTEGER PRIMARY KEY, name TEXT NOT NULL, filters TEXT NOT NULL, platforms TEXT NOT NULL, markets TEXT NOT NULL, sort TEXT NOT NULL DEFAULT 'newest', interval_seconds INTEGER NOT NULL DEFAULT 60, email_notifications_enabled INTEGER NOT NULL DEFAULT 1, last_poll REAL NOT NULL DEFAULT 0, created_at TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS items(id INTEGER PRIMARY KEY, search_id INTEGER NOT NULL, platform TEXT NOT NULL, source_id TEXT NOT NULL, title TEXT NOT NULL, price REAL, currency TEXT NOT NULL DEFAULT 'SEK', image TEXT, url TEXT NOT NULL, brand TEXT, size TEXT, condition TEXT, color TEXT, material TEXT, status TEXT NOT NULL DEFAULT 'unknown', first_seen TEXT NOT NULL, last_seen TEXT NOT NULL, notified INTEGER NOT NULL DEFAULT 0, UNIQUE(platform,source_id));
         CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS connector_status(platform TEXT PRIMARY KEY,state TEXT NOT NULL,message TEXT NOT NULL,checked_at TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS email_outbox(id INTEGER PRIMARY KEY,search_id INTEGER NOT NULL,item_id INTEGER NOT NULL UNIQUE,created_at TEXT NOT NULL,attempts INTEGER NOT NULL DEFAULT 0,last_error TEXT,sent_at TEXT);
         """)
+        columns={r[1] for r in c.execute("PRAGMA table_info(searches)")}
+        if "email_notifications_enabled" not in columns:
+            c.execute("ALTER TABLE searches ADD COLUMN email_notifications_enabled INTEGER NOT NULL DEFAULT 1")
         sql=c.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='items'").fetchone()[0]
         if "UNIQUE(platform,source_id)" in sql.replace(" ",""):
             c.executescript("""
@@ -1435,18 +1443,24 @@ def matches(item: dict[str,Any], f:dict[str,Any]) -> bool:
     return True
 
 
-def record_item(search_id:int,item:dict[str,Any]):
+def record_item(search_id:int,item:dict[str,Any],queue_email:bool=True):
     with db() as c:
         previous=c.execute("SELECT status FROM items WHERE platform=? AND source_id=?",(item["platform"],item["source_id"])).fetchone()
         if item.get("status")=="sold":
             if previous: c.execute("UPDATE items SET status='sold',last_seen=? WHERE platform=? AND source_id=?",(now(),item["platform"],item["source_id"]))
             return
-        c.execute("""INSERT INTO items(search_id,platform,source_id,title,price,currency,image,url,brand,size,condition,color,material,status,first_seen,last_seen,notified)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1) ON CONFLICT(search_id,platform,source_id) DO UPDATE SET title=excluded.title,price=excluded.price,image=excluded.image,url=excluded.url,status=excluded.status,last_seen=excluded.last_seen""",
+        cur=c.execute("""INSERT INTO items(search_id,platform,source_id,title,price,currency,image,url,brand,size,condition,color,material,status,first_seen,last_seen,notified)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1) ON CONFLICT(search_id,platform,source_id) DO NOTHING""",
         (search_id,item["platform"],item["source_id"],item["title"],item.get("price"),item.get("currency","SEK"),item.get("image"),item["url"],item.get("brand"),item.get("size"),item.get("condition"),item.get("color"),item.get("material"),item.get("status","unknown"),now(),now()))
+        if cur.rowcount:
+            if queue_email:
+                enabled=c.execute("SELECT email_notifications_enabled FROM searches WHERE id=?",(search_id,)).fetchone()
+                if enabled and enabled[0]: c.execute("INSERT OR IGNORE INTO email_outbox(search_id,item_id,created_at) VALUES(?,?,?)",(search_id,cur.lastrowid,now()))
+        else:
+            c.execute("UPDATE items SET title=?,price=?,image=?,url=?,status=?,last_seen=? WHERE search_id=? AND platform=? AND source_id=?",(item["title"],item.get("price"),item.get("image"),item["url"],item.get("status","unknown"),now(),search_id,item["platform"],item["source_id"]))
 
 
-async def refresh_search(search_id:int):
+async def refresh_search(search_id:int,suppress_email:bool=False):
     with db() as c:
         row=c.execute("SELECT * FROM searches WHERE id=?",(search_id,)).fetchone()
     if not row:return
@@ -1461,11 +1475,68 @@ async def refresh_search(search_id:int):
                     if filters.get("conditions"): local_filters["conditions"]=[]
                     if filters.get("price_min") not in (None,""): local_filters["price_min"]=""
                     if filters.get("price_max") not in (None,""): local_filters["price_max"]=""
-                if matches(item,local_filters): record_item(search_id,item)
+                if matches(item,local_filters): record_item(search_id,item,not suppress_email)
             with db() as c: c.execute("INSERT INTO connector_status VALUES(?,?,?,?) ON CONFLICT(platform) DO UPDATE SET state=excluded.state,message=excluded.message,checked_at=excluded.checked_at",(platform,"connected" if results else "no_results","Anslutningen svarade utan fel.",now()))
         except RuntimeError as exc:
             print("connector:",exc)
             with db() as c: c.execute("INSERT INTO connector_status VALUES(?,?,?,?) ON CONFLICT(platform) DO UPDATE SET state=excluded.state,message=excluded.message,checked_at=excluded.checked_at",(platform,"error",str(exc)[:500],now()))
+    if not suppress_email: await asyncio.to_thread(dispatch_email_outbox,search_id)
+
+
+def email_config():
+    with db() as c:
+        row=c.execute("SELECT value FROM settings WHERE key='email'").fetchone()
+        verified=c.execute("SELECT value FROM settings WHERE key='email_verified' ").fetchone()
+    if row:
+        try: config=json.loads(fernet().decrypt(row[0].encode()).decode())
+        except (InvalidToken,ValueError): config={}
+    else: config={}
+    config["verified"]=bool(verified and verified[0]==config.get("recipient","").casefold())
+    config["password_configured"]=bool(get_secret("SMTP_PASSWORD"))
+    return config
+
+
+def send_email(recipient:str,subject:str,body:str):
+    conf=email_config()
+    host=conf.get("smtp_host","").strip(); port=int(conf.get("smtp_port",587))
+    username=conf.get("smtp_username","").strip(); password=get_secret("SMTP_PASSWORD") or ""
+    sender=conf.get("sender","").strip() or username
+    if not host or not sender: raise RuntimeError("Ange SMTP-server och avsändaradress i Inställningar.")
+    msg=EmailMessage(); msg["Subject"]=subject; msg["From"]=sender; msg["To"]=recipient; msg.set_content(body)
+    mode=conf.get("security","starttls")
+    if mode=="ssl":
+        with smtplib.SMTP_SSL(host,port,timeout=20) as smtp:
+            if username: smtp.login(username,password)
+            smtp.send_message(msg)
+    else:
+        with smtplib.SMTP(host,port,timeout=20) as smtp:
+            smtp.ehlo()
+            if mode=="starttls": smtp.starttls(); smtp.ehlo()
+            if username: smtp.login(username,password)
+            smtp.send_message(msg)
+
+
+def dispatch_email_outbox(search_id:int):
+    conf=email_config()
+    if not conf.get("verified") or not conf.get("recipient"): return
+    with db() as c:
+        search=c.execute("SELECT name,email_notifications_enabled FROM searches WHERE id=?",(search_id,)).fetchone()
+        if not search or not search["email_notifications_enabled"]: return
+        rows=c.execute("SELECT o.id,i.title,i.price,i.platform,i.url FROM email_outbox o JOIN items i ON i.id=o.item_id WHERE o.search_id=? AND o.sent_at IS NULL ORDER BY o.id LIMIT 100",(search_id,)).fetchall()
+    if not rows:return
+    lines=[f"Nya annonser för bevakningen {search['name']}:",""]
+    for row in rows:
+        price="Pris saknas" if row["price"] is None else f"{row['price']:g} kr"
+        lines.extend([f"{row['title']} — {price} ({row['platform']})",row["url"],""])
+    try:
+        send_email(conf["recipient"],f"{len(rows)} nya annonser: {search['name']}","\n".join(lines))
+    except Exception as exc:
+        with db() as c:
+            for row in rows:c.execute("UPDATE email_outbox SET attempts=attempts+1,last_error=? WHERE id=?",(str(exc)[:500],row["id"]))
+        print("email delivery:",exc)
+        return
+    with db() as c:
+        for row in rows:c.execute("UPDATE email_outbox SET attempts=attempts+1,last_error=NULL,sent_at=? WHERE id=?",(now(),row["id"]))
 
 
 async def scheduler():
@@ -1530,9 +1601,9 @@ async def create_search(payload:dict[str,Any]):
     if not selected_platforms:
         selected_platforms=payload.get("platforms",["Vinted"])
     with db() as c:
-        cur=c.execute("INSERT INTO searches(name,filters,platforms,markets,sort,interval_seconds,created_at) VALUES(?,?,?,?,?,?,?)",(name,json.dumps(payload.get("filters",{})),json.dumps(selected_platforms),json.dumps(markets),payload.get("sort","newest"),interval,now()))
+        cur=c.execute("INSERT INTO searches(name,filters,platforms,markets,sort,interval_seconds,email_notifications_enabled,created_at) VALUES(?,?,?,?,?,?,?,?)",(name,json.dumps(payload.get("filters",{})),json.dumps(selected_platforms),json.dumps(markets),payload.get("sort","newest"),interval,int(bool(payload.get("email_notifications_enabled",True))),now()))
         sid=cur.lastrowid
-    await refresh_search(sid)
+    await refresh_search(sid,suppress_email=True)
     return {"id":sid}
 
 
@@ -1551,8 +1622,8 @@ async def edit_search(sid:int,payload:dict[str,Any]):
     with db() as c:
         exists=c.execute("SELECT 1 FROM searches WHERE id=?",(sid,)).fetchone()
         if not exists: raise HTTPException(404,"Bevakningen hittades inte")
-        c.execute("UPDATE searches SET name=?,filters=?,platforms=?,markets=?,sort=?,interval_seconds=?,last_poll=0 WHERE id=?",(name,json.dumps(payload.get("filters",{})),json.dumps(selected_platforms),json.dumps(markets),sort,interval,sid))
-    await refresh_search(sid)
+        c.execute("UPDATE searches SET name=?,filters=?,platforms=?,markets=?,sort=?,interval_seconds=?,email_notifications_enabled=?,last_poll=0 WHERE id=?",(name,json.dumps(payload.get("filters",{})),json.dumps(selected_platforms),json.dumps(markets),sort,interval,int(bool(payload.get("email_notifications_enabled",True))),sid))
+    await refresh_search(sid,suppress_email=True)
     return {"id":sid,"updated":True}
 
 @app.get("/api/searches/{sid}/items")
@@ -1688,9 +1759,64 @@ def status():
 def read_settings():
     with db() as c:
         row = c.execute("SELECT value FROM settings WHERE key='general'").fetchone()
-        configured = {r[0] for r in c.execute("SELECT key FROM settings WHERE key LIKE 'secret:%'")}
+        configured = {r[0] for r in c.execute("SELECT key FROM settings WHERE key LIKE 'secret:%' AND key!='secret:SMTP_PASSWORD'")}
     general = GENERAL_DEFAULTS | (json.loads(row[0]) if row else {})
-    return {"general": general, "configured_keys": [key.removeprefix("secret:") for key in configured]}
+    email=email_config()
+    return {"general": general, "configured_keys": [key.removeprefix("secret:") for key in configured],"email":email}
+
+
+@app.put("/api/settings/email")
+def save_email_settings(payload:dict[str,Any]):
+    recipient=str(payload.get("recipient","")).strip()
+    if recipient and ("@" not in recipient or "." not in recipient.rsplit("@",1)[-1]):
+        raise HTTPException(400,"Ange en giltig e-postadress.")
+    try: port=max(1,min(65535,int(payload.get("smtp_port",587))))
+    except (TypeError,ValueError): raise HTTPException(400,"Ogiltig SMTP-port.")
+    security=payload.get("security","starttls")
+    if security not in {"starttls","ssl","none"}: raise HTTPException(400,"Ogiltig SMTP-säkerhet.")
+    config={"recipient":recipient,"smtp_host":str(payload.get("smtp_host","")).strip(),"smtp_port":port,"smtp_username":str(payload.get("smtp_username","")).strip(),"sender":str(payload.get("sender","")).strip(),"security":security}
+    previous=email_config().get("recipient","").casefold()
+    with db() as c:
+        encrypted_config=fernet().encrypt(json.dumps(config).encode()).decode()
+        c.execute("INSERT INTO settings(key,value) VALUES('email',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",(encrypted_config,))
+        if previous!=recipient.casefold(): c.execute("DELETE FROM settings WHERE key='email_verified'")
+        secret=str(payload.get("smtp_password","")).strip()
+        if secret:
+            encrypted=fernet().encrypt(secret.encode()).decode()
+            c.execute("INSERT INTO settings(key,value) VALUES('secret:SMTP_PASSWORD',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",(encrypted,))
+    return read_settings()
+
+
+@app.post("/api/settings/email/verify")
+def send_email_verification(request:Request):
+    config=email_config()
+    if not config.get("recipient"): raise HTTPException(400,"Spara din e-postadress först.")
+    token=secrets.token_urlsafe(32)
+    digest=hashlib.sha256(token.encode()).hexdigest()
+    expires=time.time()+24*60*60
+    with db() as c:
+        c.execute("INSERT INTO settings(key,value) VALUES('email_verification_hash',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",(digest,))
+        c.execute("INSERT INTO settings(key,value) VALUES('email_verification_expires',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",(str(expires),))
+    link=str(request.base_url).rstrip("/")+"/api/settings/email/confirm?token="+token
+    try: send_email(config["recipient"],"Bekräfta e-postaviseringar",f"Klicka på länken för att bekräfta din adress:\n\n{link}\n\nLänken gäller i 24 timmar.")
+    except Exception as exc: raise HTTPException(502,f"Kunde inte skicka mejlet: {str(exc)[:250]}")
+    return {"ok":True,"message":"Verifieringslänk skickad. Kolla även skräpposten."}
+
+
+@app.get("/api/settings/email/confirm",response_class=HTMLResponse)
+def confirm_email(token:str=""):
+    digest=hashlib.sha256(token.encode()).hexdigest()
+    with db() as c:
+        saved=c.execute("SELECT value FROM settings WHERE key='email_verification_hash'").fetchone()
+        expiry=c.execute("SELECT value FROM settings WHERE key='email_verification_expires'").fetchone()
+        config=c.execute("SELECT value FROM settings WHERE key='email'").fetchone()
+        if not saved or not expiry or not config or not secrets.compare_digest(saved[0],digest) or float(expiry[0])<time.time():
+            return HTMLResponse("<h1>Länken är ogiltig eller har gått ut</h1><p>Skicka en ny verifieringslänk från Inställningar.</p>",status_code=400)
+        try: recipient=json.loads(fernet().decrypt(config[0].encode()).decode()).get("recipient","").casefold()
+        except (InvalidToken,ValueError): return HTMLResponse("<h1>Inställningarna kunde inte läsas</h1>",status_code=500)
+        c.execute("INSERT INTO settings(key,value) VALUES('email_verified',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",(recipient,))
+        c.execute("DELETE FROM settings WHERE key IN ('email_verification_hash','email_verification_expires')")
+    return HTMLResponse("<h1>E-postadressen är verifierad</h1><p>Du kan stänga den här sidan och gå tillbaka till Market search.</p>")
 
 
 @app.put("/api/settings/general")

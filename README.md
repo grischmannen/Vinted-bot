@@ -1,6 +1,6 @@
 # Market search
 
-A Swedish, Docker-ready multi-market listing watcher. The app supports saved searches, multi-select criteria, market/platform selection, SEK display, result cards, and an in-app simulated notification record.
+A Swedish, Docker-ready multi-market listing watcher. The app supports saved searches, multi-select criteria, market/platform selection, SEK display, result cards, and optional email alerts for newly discovered listings.
 
 ## Run
 
@@ -8,7 +8,9 @@ A Swedish, Docker-ready multi-market listing watcher. The app supports saved sea
 2. Run `docker compose up --build -d`.
 3. Open http://localhost:8000.
 
-The ⚙ settings panel has General and API Keys sections. Theme and default refresh interval are saved in SQLite. API keys are encrypted with Fernet before being stored; set `APP_ENCRYPTION_KEY` in `.env` if you want to manage the encryption key yourself. Otherwise, the app generates and persists one in the Docker data volume. Tradera credentials saved in the panel override environment credentials; when absent, the app falls back to `TRADERA_APP_ID` and `TRADERA_APP_KEY`.
+The ⚙ settings panel has General, email, and API Keys sections. Theme and default refresh interval are saved in SQLite. API keys, SMTP credentials, and email settings are encrypted with Fernet before being stored; set `APP_ENCRYPTION_KEY` in `.env` if you want to manage the encryption key yourself. Otherwise, the app generates and persists one alongside the database. Tradera credentials saved in the panel override environment credentials; when absent, the app falls back to `TRADERA_APP_ID` and `TRADERA_APP_KEY`.
+
+Email alerts are optional. Configure an SMTP host, port, security mode, and account in Settings, save the recipient address, then send and open the verification link. Enable email individually for each watch. The app batches newly discovered listings into one message per watch refresh and retries failed delivery from its SQLite outbox. The first fetch after creating or editing a watch is silent so existing catalog results do not arrive as alerts. Mail is sent only while the app is running. Use an app password when your provider requires one.
 
 Vinted Sweden uses a live catalog integration. The app initializes a Swedish web session with `vinted-api-wrapper`, then reads the current catalog, filter facets, and listings from Vinted's Swedish API. It supports source sorting, category, brand, size, condition, color, material, keywords, and price filters; filter menus are populated from Vinted's own Swedish options. Vinted's API is undocumented and may change, so an update to the connector may be needed if its endpoints change. A custom JSON feed can override the built-in Vinted source.
 
@@ -27,5 +29,5 @@ New searches select Vinted Sweden, Plick Sweden, Sellpy Sweden, Tradera, Depop, 
 - Ekvinta is a shop catalog, not a peer-to-peer marketplace. Its public Store API returns currently published products, EUR prices and stock state; the connector converts prices to SEK and maps site attributes such as brand, waist, color, material and gender.
 - Depop's provider currently offers price sorting but not a newest sort, and its search is scoped to the US market. Each API.SH search request costs one credit.
 - The one-minute refresh interval is the default. A lower bound is enforced to avoid excessive polling.
-- Notification events are stored as simulated in-app records; no email, push, or messaging service is configured.
+- Email requires working SMTP credentials and a verified recipient address; no mail service is bundled by default.
 - Listings whose sale state cannot be confirmed are marked “Status okänd”. Confirmed sold listings are excluded from results.
