@@ -1859,6 +1859,8 @@ def matches(item: dict[str,Any], f:dict[str,Any]) -> bool:
         raw=unicodedata.normalize("NFKD",str(v or "")).casefold()
         return "".join(ch for ch in raw if ch.isalnum())
     text=" ".join([norm(item.get(k)) for k in ("title","description","brand","size","condition","color","material","category","gender")])
+    excluded=[norm(value).strip() for value in f.get("exclude_keywords",[]) if norm(value).strip()]
+    if any(value in text for value in excluded): return False
     for k in ("keywords","brands","sizes","categories","conditions","colors","materials","genders","special_categories"):
         vals=f.get(k,[])
         if not vals: continue
