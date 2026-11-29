@@ -61,7 +61,7 @@ dialog#tutorial-dialog::backdrop { background: #000a; }
 #tutorial-close { position: absolute; top: 14px; right: 14px; min-width: 44px; font-size: 24px; }
 .tutorial-note { padding: 12px; border-left: 3px solid var(--accent); background: #20202066; }
 #tutorial-done { width: 100%; margin-top: 8px; }
-#tutorial-open { margin-bottom: 18px; }
+
 @media (max-width: 680px) {
   .tutorial-content { padding: 20px; }
   dialog#tutorial-dialog { max-height: 90dvh; }
