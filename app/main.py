@@ -39,6 +39,7 @@ VINTED_SESSION = None
 VINTED_SESSION_LOCK = threading.Lock()
 VINTED_FACET_CACHE: dict[tuple[str,str],tuple[float,list[dict[str,Any]]]] = {}
 VINTED_CATALOG_CACHE: tuple[float,list[dict[str,Any]]] | None = None
+VINTED_APISH_CATALOG_CACHE: tuple[float,list[dict[str,Any]]] | None = None
 PLICK_OPTION_CACHE: tuple[float,dict[str,list[dict[str,str]]]] | None = None
 PLICK_SIZE_OPTION_CACHE: dict[tuple[str,...],tuple[float,list[dict[str,str]]]] = {}
 SELLPY_FACET_CACHE: dict[str,tuple[float,dict[str,list[str]]]] = {}
@@ -822,6 +823,108 @@ def vinted_search(filters: dict[str,Any], sort: str = "newest") -> list[dict[str
         if url.startswith("/"): url="https://www.vinted.se"+url
         item={"platform":"Vinted","source_id":str(x["id"]),"title":str(x["title"]),"price":amount,"currency":"SEK","image":image,"url":url,"brand":first_line or None,"size":parts[0] if len(parts)>1 else None,"condition":parts[1] if len(parts)>1 else None,"color":None,"material":None,"status":"unknown","_filters_applied":applied}
         out.append(item)
+    return out
+
+
+def vinted_apish_key() -> str | None:
+    # API.SH uses one account key across platforms. Older deployments may have
+    # saved that shared key in the Depop field before Vinted had its own adapter.
+    return secret_or_env("VINTED_API_KEY") or secret_or_env("APISH_API_KEY") or secret_or_env("DEPOP_API_KEY")
+
+
+def vinted_apish_catalog() -> list[dict[str,Any]]:
+    global VINTED_APISH_CATALOG_CACHE
+    api_key=vinted_apish_key()
+    if not api_key: return []
+    if not VINTED_APISH_CATALOG_CACHE or time.monotonic()-VINTED_APISH_CATALOG_CACHE[0]>=86400:
+        try:
+            response=httpx.get("https://api.api.sh/vinted/v1/catalog",params={"country":"SE"},headers={"Accept":"application/json","x-api-key":api_key},timeout=30)
+            response.raise_for_status()
+            payload=response.json()
+            flat=[]
+            def walk(nodes,path=()):
+                for node in nodes or []:
+                    if not isinstance(node,dict) or node.get("id") is None: continue
+                    current=path+(str(node.get("title") or ""),)
+                    children=node.get("catalogs") or []
+                    flat.append({"id":str(node["id"]),"title":str(node.get("title") or ""),"label":" > ".join(part for part in current if part),"leaf":not bool(children)})
+                    walk(children,current)
+            walk(payload.get("catalogs",[]) if isinstance(payload,dict) else [])
+            VINTED_APISH_CATALOG_CACHE=(time.monotonic(),flat)
+        except (httpx.HTTPError,ValueError) as exc:
+            code=getattr(getattr(exc,"response",None),"status_code",None)
+            raise RuntimeError(f"API.SH kunde inte hämta Vinteds svenska kategorier{f' (HTTP {code})' if code else ''}: {exc}") from exc
+    return VINTED_APISH_CATALOG_CACHE[1]
+
+
+def vinted_apish_filter_payload() -> dict[str,Any]:
+    categories=vinted_apish_catalog()
+    return {"locale":"sv-SE","categories":categories,"filters":[],"options":{
+        "status":[{"id":value,"title":label,"label":label} for value,label in (("6","Ny med prislapp"),("1","Ny utan prislapp"),("2","Mycket bra"),("3","Bra"),("4","Gott skick"))],
+        "color":[],"material":[]}}
+
+
+def vinted_apish_search(filters: dict[str,Any], sort: str = "newest") -> list[dict[str,Any]]:
+    """Use API.SH's hosted Vinted connector when Render cannot bootstrap Vinted cookies."""
+    api_key=vinted_apish_key()
+    if not api_key:
+        raise RuntimeError("Vinted blockerar Render (HTTP 403). Lägg in din API.SH-nyckel under Vinted API-nyckel i Inställningar.")
+    query=" ".join(str(value).strip() for value in filters.get("keywords",[]) if str(value).strip())
+    brands=[str(value).strip() for value in filters.get("brands",[]) if str(value).strip()]
+    if not query and brands:
+        query=" ".join(brands)
+    params:dict[str,Any]={"country":"SE","sort":{"newest":"newest","cheapest":"price_asc","expensive":"price_desc"}.get(sort,"newest"),"page":1}
+    if query: params["q"]=query
+    if filters.get("price_min") not in (None,""): params["price_from"]=filters["price_min"]
+    if filters.get("price_max") not in (None,""): params["price_to"]=filters["price_max"]
+
+    status_ids=[]
+    for value in filters.get("conditions",[]):
+        label=normalize_category(value)
+        if any(word in label for word in ("utanlappar", "utanprislapp", "withouttags")): status_ids.append("1")
+        elif any(word in label for word in ("tag", "prislapp")): status_ids.append("6")
+        elif label in {"ny", "new", "newwithouttags", "nyutanlappar"}: status_ids.append("1")
+        elif any(word in label for word in ("mycketbra", "verygood")): status_ids.append("2")
+        elif label in {"bra", "good", "gottskick"}: status_ids.append("3")
+        elif any(word in label for word in ("acceptabel", "satisfactory", "slitet")): status_ids.append("4")
+    if status_ids: params["status_ids"]=",".join(dict.fromkeys(status_ids))
+
+    categories=[str(value).strip() for value in filters.get("categories",[]) if str(value).strip()]
+    if categories:
+        catalog_ids=[]
+        for selected in categories:
+            catalog_ids.extend(option["id"] for option in vinted_apish_catalog() if option["leaf"] and category_matches(selected,option["label"]))
+        if catalog_ids: params["catalog_ids"]=",".join(dict.fromkeys(catalog_ids))
+
+    try:
+        response=httpx.get("https://api.api.sh/vinted/v1/search",params=params,headers={"Accept":"application/json","x-api-key":api_key},timeout=45)
+        response.raise_for_status()
+        payload=response.json()
+    except (httpx.HTTPError,ValueError) as exc:
+        code=getattr(getattr(exc,"response",None),"status_code",None)
+        raise RuntimeError(f"Vinted API.SH-sökning misslyckades{f' (HTTP {code})' if code else ''}: {exc}") from exc
+    if not isinstance(payload,dict) or payload.get("success") is False:
+        raise RuntimeError(f"Vinted API.SH returnerade fel: {payload.get('error','oväntat svar') if isinstance(payload,dict) else 'oväntat svar'}")
+    rows=payload.get("items",[])
+    applied=[]
+    if categories and params.get("catalog_ids"): applied.append("categories")
+    if status_ids: applied.append("conditions")
+    if filters.get("price_min") not in (None,""): applied.append("price_min")
+    if filters.get("price_max") not in (None,""): applied.append("price_max")
+    out=[]
+    for item in rows if isinstance(rows,list) else []:
+        if not isinstance(item,dict): continue
+        item_id=item.get("id")
+        title=str(item.get("title") or "").strip()
+        url=item.get("url")
+        if not item_id or not title or not url: continue
+        currency=str(item.get("currency") or "SEK").upper()
+        try:
+            amount=float(item.get("price")) if item.get("price") is not None else None
+            amount=round(amount*sek_rate(currency),2) if amount is not None else None
+        except (TypeError,ValueError): amount=None
+        images=item.get("images") or []
+        out.append({"platform":"Vinted","source_id":str(item_id),"title":title,"price":amount,"currency":"SEK","image":item.get("image") or (images[0] if images else None),"url":str(url),"brand":item.get("brand"),"size":item.get("size"),"condition":item.get("condition"),"color":item.get("color"),"material":item.get("material"),"category":item.get("category"),"status":"unknown","_filters_applied":applied})
     return out
 
 
@@ -1681,6 +1784,7 @@ def search_platform(platform: str, filters: dict[str, Any], sort: str = "newest"
         return grailed_search(filters,sort)
     if platform=="Vinted":
         if secret_or_env("VINTED_FEED_URL"): return json_feed_search(platform,filters)
+        if vinted_apish_key(): return vinted_apish_search(filters,sort)
         return vinted_search(filters,sort)
     if platform=="Plick":
         if secret_or_env("PLICK_FEED_URL"): return json_feed_search(platform,filters)
@@ -2019,6 +2123,7 @@ async def refresh(sid:int,user=Depends(require_user)):
 def vinted_filter_options_api(query:str="",categories:str="",user=Depends(require_user)):
     try:
         selected=[x.strip() for x in categories.split("||") if x.strip()]
+        if vinted_apish_key(): return vinted_apish_filter_payload()
         return vinted_filter_payload(query[:160],selected)
     except RuntimeError as exc:
         raise HTTPException(502,str(exc)) from exc
@@ -2042,7 +2147,7 @@ def market_filter_options_api(markets:str="",query:str="",categories:str="",user
                 seen.add(label.casefold())
     try:
         if "Vinted" in wanted:
-            v=vinted_filter_payload(query[:160],selected_categories)
+            v=vinted_apish_filter_payload() if vinted_apish_key() else vinted_filter_payload(query[:160],selected_categories)
             raw_categories.extend({"platform":"Vinted",**item} for item in v.get("categories",[]) if item.get("leaf"))
             for code,target in (("size","size"),("status","status"),("color","color"),("material","material")):
                 add_option= v.get("options",{}).get(code,[])
@@ -2107,7 +2212,7 @@ def status(user=Depends(require_user)):
     states={}
     for p in PLATFORMS:
         if p=="Tradera": states[p]="configured" if configured else "requires developer credentials"
-        elif p=="Vinted": states[p]="ready (Vinted Sverige)" if not secret_or_env("VINTED_FEED_URL") else "configured (custom feed)"
+        elif p=="Vinted": states[p]="configured (custom feed)" if secret_or_env("VINTED_FEED_URL") else "connected via API.SH" if vinted_apish_key() else "direct Vinted session (Render may be blocked; API.SH key recommended)"
         elif p=="Plick": states[p]="ready (Plick Sverige)" if not secret_or_env("PLICK_FEED_URL") else "configured (custom feed)"
         elif p=="Sellpy": states[p]="ready (Sellpy Sverige)" if not secret_or_env("SELLPY_FEED_URL") else "configured (custom feed)"
         elif p=="Depop": states[p]="configured (authorized JSON feed)" if secret_or_env("DEPOP_FEED_URL") else "connected via API.SH" if secret_or_env("DEPOP_API_KEY") else "requires API.SH API key or a Depop-approved JSON search feed (direct endpoint returns HTTP 403)"
