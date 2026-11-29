@@ -921,6 +921,16 @@ def vinted_apish_search(filters: dict[str,Any], sort: str = "newest") -> list[di
             catalog_ids.extend(option["id"] for option in vinted_apish_catalog() if option["leaf"] and category_matches(selected,option["label"]))
         if catalog_ids: params["catalog_ids"]=",".join(dict.fromkeys(catalog_ids))
 
+    # Some Vinted filters (for example size, color and material) are applied
+    # locally because this adapter has labels but no API.SH facet IDs for them.
+    # Anchor those searches to the top-level Vinted catalogs instead of sending
+    # an empty query that API.SH rejects.
+    local_filter_values=any(filters.get(key) for key in ("sizes","colors","materials","genders","special_categories","conditions","categories"))
+    has_search_filter=any(key in params for key in ("price_from","price_to","status_ids","catalog_ids"))
+    if not query and local_filter_values and not has_search_filter:
+        roots=[option["id"] for option in vinted_apish_catalog() if " > " not in option["label"]]
+        if roots: params["catalog_ids"]=",".join(dict.fromkeys(roots))
+
     # API.SH rejects an unfiltered Vinted browse with HTTP 400. Do not send
     # empty searches (or filters this adapter cannot pass as API.SH ids).
     if not query and not any(key in params for key in ("price_from","price_to","status_ids","catalog_ids")):
