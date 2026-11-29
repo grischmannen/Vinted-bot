@@ -2334,7 +2334,7 @@ def admin_api_status(user=Depends(require_admin)):
             total=int(stats["total"] or 0)
             state="unmätt" if not latest else "ok"
             if latest and (latest["error_type"] or (latest["status_code"] or 0)>=400): state="fel"
-            if latest and latest["duration_ms"]>=slow: state="långsam"
+            elif latest and latest["duration_ms"]>=slow: state="långsam"
             if (rpm_limit and rpm>rpm_limit) or (day_limit and total>day_limit): state="gräns överskriden"
             elif limit_errors: state="kvotfel senaste dygnet" if not latest_request or latest_request["error_type"] not in ("rate_limit","quota_error") else "gräns överskriden"
             results.append({"platform":platform,"state":state,"calls_24h":total,"calls_per_minute":rpm,
