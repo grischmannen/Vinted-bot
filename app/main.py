@@ -1882,8 +1882,16 @@ def matches(item: dict[str,Any], f:dict[str,Any]) -> bool:
             if not modes.get(item.get("platform"),False): return False
             if not any(norm(v) in norm(item.get("title")) for v in vals): return False
     p=item.get("price")
-    if p is not None and f.get("price_min") not in (None,"") and p<float(f["price_min"]): return False
-    if p is not None and f.get("price_max") not in (None,"") and p>float(f["price_max"]): return False
+    has_price_bound=f.get("price_min") not in (None,"") or f.get("price_max") not in (None,"")
+    if has_price_bound:
+        try:
+            # Prices are normalized to SEK by each connector before matching.
+            # An unknown price cannot satisfy a requested price range.
+            p=float(p) if p is not None else None
+            if p is None or not math.isfinite(p): return False
+            if f.get("price_min") not in (None,"") and p<float(f["price_min"]): return False
+            if f.get("price_max") not in (None,"") and p>float(f["price_max"]): return False
+        except (TypeError,ValueError): return False
     return True
 
 
@@ -1925,13 +1933,7 @@ async def refresh_search_group(searches:list[dict[str,Any]],suppress_email:bool=
             log_api_metric(f"https://{platform.casefold()}.connector/search",(time.perf_counter()-started)*1000,200,metric_kind="connector")
             matching=[]
             for item in results:
-                local_filters=filters
-                if platform=="Tradera":
-                    local_filters=dict(filters)
-                    if filters.get("conditions"): local_filters["conditions"]=[]
-                    if filters.get("price_min") not in (None,""): local_filters["price_min"]=""
-                    if filters.get("price_max") not in (None,""): local_filters["price_max"]=""
-                if matches(item,local_filters):
+                if matches(item,filters):
                     matching.append(item)
             for search in searches:
                 first_fetch=not float(search.get("last_poll") or 0)
@@ -2162,9 +2164,18 @@ async def edit_search(sid:int,payload:dict[str,Any],user=Depends(require_user)):
     try: interval=max(user["min_interval_seconds"],min(86400,int(payload.get("interval_seconds",300))))
     except (TypeError,ValueError): raise HTTPException(400,"Ogiltigt uppdateringsintervall")
     with db() as c:
-        owner_search(sid,user["id"])
-        c.execute("UPDATE searches SET name=?,filters=?,platforms=?,markets=?,sort=?,interval_seconds=?,email_notifications_enabled=?,last_poll=0 WHERE id=?",(name,json.dumps(payload.get("filters",{})),json.dumps(selected_platforms),json.dumps(markets),sort,interval,int(bool(payload.get("email_notifications_enabled",True))),sid))
-    return {"id":sid,"updated":True,"queued":True}
+        existing=owner_search(sid,user["id"])
+        filters=json.dumps(payload.get("filters",{}))
+        platforms=json.dumps(selected_platforms)
+        filters_changed=json.loads(existing["filters"])!=payload.get("filters",{}) or json.loads(existing["platforms"])!=selected_platforms
+        if filters_changed:
+            # Previously matched rows must not survive a change to the query:
+            # the results endpoint and browser delta cache otherwise keep
+            # showing listings captured under the old criteria.
+            c.execute("DELETE FROM email_outbox WHERE search_id=?",(sid,))
+            c.execute("DELETE FROM items WHERE search_id=?",(sid,))
+        c.execute("UPDATE searches SET name=?,filters=?,platforms=?,markets=?,sort=?,interval_seconds=?,email_notifications_enabled=?,last_poll=0 WHERE id=?",(name,filters,platforms,json.dumps(markets),sort,interval,int(bool(payload.get("email_notifications_enabled",True))),sid))
+    return {"id":sid,"updated":True,"queued":True,"results_reset":filters_changed}
 
 @app.get("/api/searches/{sid}/items")
 def search_items(sid:int, sort:str|None=None,limit:int=40,offset:int=0,since:str|None=None,user=Depends(require_user)):
