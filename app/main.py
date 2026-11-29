@@ -623,8 +623,31 @@ def vinted_headers_and_cookies(client) -> tuple[dict[str,str],dict[str,str]]:
     token=cookies.get("access_token_web")
     anon=cookies.get("anon_id")
     missing=[name for name,value in (("access_token_web",token),("anon_id",anon)) if not value]
+    bootstrap_status=getattr(client,"_marketsearch_catalog_bootstrap_status",None)
+    if missing and not getattr(client,"_marketsearch_catalog_bootstrap_attempted",False):
+        # Some Vinted edge responses set the anonymous API cookies on the
+        # normal catalog page rather than on the homepage/redirect response.
+        setattr(client,"_marketsearch_catalog_bootstrap_attempted",True)
+        response=None
+        try:
+            page_headers=dict(client.headers)
+            page_headers.update({"Accept":"text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8","Referer":f"{client.base_url}/"})
+            response=scraper.get(f"{client.base_url}/catalog",headers=page_headers,proxies=getattr(client,"proxy",None),timeout=20)
+            bootstrap_status=response.status_code
+            setattr(client,"_marketsearch_catalog_bootstrap_status",bootstrap_status)
+            if response.cookies is not None: cookies.update(response.cookies.get_dict())
+            for jar in (getattr(scraper,"cookies",None),getattr(client,"cookies",None)):
+                if jar is not None:
+                    try: cookies.update(jar.get_dict())
+                    except Exception: continue
+            token=cookies.get("access_token_web")
+            anon=cookies.get("anon_id")
+            missing=[name for name,value in (("access_token_web",token),("anon_id",anon)) if not value]
+        except Exception as exc:
+            setattr(client,"_marketsearch_catalog_bootstrap_status",type(exc).__name__)
     if missing:
-        raise RuntimeError(f"Vinted Sverige-sessionen saknar cookie: {', '.join(missing)}.")
+        detail=f" Katalogsidan svarade HTTP {bootstrap_status}." if isinstance(bootstrap_status,int) else f" Katalogsidans startfel: {bootstrap_status}." if bootstrap_status else ""
+        raise RuntimeError(f"Vinted Sverige-sessionen saknar cookie: {', '.join(missing)}.{detail}")
     headers={k:v for k,v in client.headers.items() if k.lower()!="host"}
     headers.update({"Accept":"application/json, text/plain, */*","Authorization":f"Bearer {token}","x-anon-id":anon,"Locale":"sv-SE","Origin":"https://www.vinted.se","Referer":"https://www.vinted.se/"})
     return headers,cookies
@@ -637,6 +660,7 @@ def vinted_api_get(path: str, params: dict[str,Any]) -> dict[str,Any]:
         response=httpx.get(f"https://api.vinted.se{path}",headers=headers,cookies=cookies,params=params,timeout=20)
         if response.status_code==401:
             client.update_cookies()
+            setattr(client,"_marketsearch_catalog_bootstrap_attempted",False)
             headers,cookies=vinted_headers_and_cookies(client)
             response=httpx.get(f"https://api.vinted.se{path}",headers=headers,cookies=cookies,params=params,timeout=20)
         response.raise_for_status()
