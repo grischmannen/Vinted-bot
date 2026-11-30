@@ -823,7 +823,9 @@ def vinted_search(filters: dict[str,Any], sort: str = "newest") -> list[dict[str
             if len(ids)==len(values): applied.append(group)
             context[f"attribute_ids[{code}]"]=",".join(ids)
         if group=="brands" and len(ids)<len(values): query.extend(value for value in values if vinted_filter_ids(code,[value],context,searchable=True)==[])
-    if query: params["search_text"]=" ".join(query)
+    if query:
+        params["search_text"]=" ".join(query)
+        if keywords: applied.append("keywords")
     if filters.get("price_min") not in (None,""): params["price_from"]=filters["price_min"]
     if filters.get("price_max") not in (None,""): params["price_to"]=filters["price_max"]
     rows=[]
@@ -950,17 +952,35 @@ def vinted_apish_search(filters: dict[str,Any], sort: str = "newest") -> list[di
     if status_ids: params["status_ids"]=",".join(dict.fromkeys(status_ids))
 
     categories=[str(value).strip() for value in filters.get("categories",[]) if str(value).strip()]
+    gender_values=[str(value).strip() for value in filters.get("genders",[]) if str(value).strip()]
+    catalog=vinted_apish_catalog() if categories or gender_values else []
+    gender_aliases={
+        "herr":("herr","man","men","male","mens","män","pojkar"),
+        "dam":("dam","woman","women","female","womens","kvinnor","flickor"),
+        "unisex":("unisex",),
+    }
+    gender_roots=[]
+    for selected in gender_values:
+        normalized=normalize_category(selected)
+        aliases=next((items for name,items in gender_aliases.items() if normalized==normalize_category(name)),())
+        gender_roots.extend(option for option in catalog if " > " not in option["label"] and any(normalize_category(alias) in normalize_category(option["label"]) for alias in aliases))
+    gender_roots=list({option["id"]:option for option in gender_roots}.values())
+    category_options=[]
     if categories:
-        catalog_ids=[]
-        for selected in categories:
-            catalog_ids.extend(option["id"] for option in vinted_apish_catalog() if option["leaf"] and category_matches(selected,option["label"]))
-        if catalog_ids: params["catalog_ids"]=",".join(dict.fromkeys(catalog_ids))
+        for option in catalog:
+            if not option["leaf"] or not all(category_matches(selected,option["label"]) for selected in categories):
+                continue
+            if gender_values and gender_roots and not any(option["label"]==root["label"] or option["label"].startswith(root["label"]+" > ") for root in gender_roots):
+                continue
+            category_options.append(option)
+    catalog_ids=[option["id"] for option in category_options] if categories else [option["id"] for option in gender_roots]
+    if catalog_ids: params["catalog_ids"]=",".join(dict.fromkeys(catalog_ids))
 
     # Some Vinted filters (for example size, color and material) are applied
     # locally because this adapter has labels but no API.SH facet IDs for them.
     # Anchor those searches to the top-level Vinted catalogs instead of sending
     # an empty query that API.SH rejects.
-    local_filter_values=any(filters.get(key) for key in ("sizes","colors","materials","genders","special_categories","conditions","categories"))
+    local_filter_values=any(filters.get(key) for key in ("sizes","colors","materials","special_categories","conditions","categories"))
     has_search_filter=any(key in params for key in ("price_from","price_to","status_ids","catalog_ids"))
     if not query and local_filter_values and not has_search_filter:
         roots=[option["id"] for option in vinted_apish_catalog() if " > " not in option["label"]]
@@ -972,8 +992,21 @@ def vinted_apish_search(filters: dict[str,Any], sort: str = "newest") -> list[di
         raise RuntimeError("Vinted API.SH kräver ett sökord/märke eller ett filter som stöds (kategori, skick eller pris). Lägg till ett sökord i bevakningen.")
 
     try:
-        response=vinted_apish_get("search",params,api_key)
-        payload=response.json()
+        rows=[]
+        max_pages=5 if any(filters.get(key) for key in ("sizes","colors","materials","special_categories")) or (gender_values and not gender_roots) else 1
+        page=1
+        for _ in range(max_pages):
+            params["page"]=page
+            response=vinted_apish_get("search",params,api_key)
+            payload=response.json()
+            if not isinstance(payload,dict) or payload.get("success") is False:
+                raise RuntimeError(f"Vinted API.SH returnerade fel: {payload.get('error','oväntat svar') if isinstance(payload,dict) else 'oväntat svar'}")
+            batch=payload.get("items",[])
+            if not isinstance(batch,list) or not batch: break
+            rows.extend(batch)
+            next_page=payload.get("next_page")
+            if not next_page: break
+            page=int(next_page)
     except (httpx.HTTPError,ValueError) as exc:
         code=getattr(getattr(exc,"response",None),"status_code",None)
         detail=""
@@ -985,21 +1018,23 @@ def vinted_apish_search(filters: dict[str,Any], sort: str = "newest") -> list[di
             except ValueError:
                 detail=response.text[:240]
         raise RuntimeError(f"Vinted API.SH-sökning misslyckades{f' (HTTP {code})' if code else ''}: {detail or exc}") from exc
-    if not isinstance(payload,dict) or payload.get("success") is False:
-        raise RuntimeError(f"Vinted API.SH returnerade fel: {payload.get('error','oväntat svar') if isinstance(payload,dict) else 'oväntat svar'}")
-    rows=payload.get("items",[])
     applied=[]
+    if filters.get("keywords") and query: applied.append("keywords")
+    if not filters.get("keywords") and brands and query: applied.append("brands")
     if categories and params.get("catalog_ids"): applied.append("categories")
+    if gender_values and gender_roots and params.get("catalog_ids"): applied.append("genders")
     if status_ids: applied.append("conditions")
     if filters.get("price_min") not in (None,""): applied.append("price_min")
     if filters.get("price_max") not in (None,""): applied.append("price_max")
     out=[]
-    for item in rows if isinstance(rows,list) else []:
+    seen_ids=set()
+    for item in rows:
         if not isinstance(item,dict): continue
         item_id=item.get("id")
         title=str(item.get("title") or "").strip()
         url=item.get("url")
-        if not item_id or not title or not url: continue
+        if not item_id or str(item_id) in seen_ids or not title or not url: continue
+        seen_ids.add(str(item_id))
         currency=str(item.get("currency") or "SEK").upper()
         try:
             amount=float(item.get("price")) if item.get("price") is not None else None
@@ -1866,12 +1901,12 @@ def search_platform(platform: str, filters: dict[str, Any], sort: str = "newest"
         return grailed_search(filters,sort)
     if platform=="Vinted":
         if secret_or_env("VINTED_FEED_URL"): return json_feed_search(platform,filters)
-        if vinted_manual_credentials_configured():
-            try: return vinted_search(filters,sort)
-            except RuntimeError:
-                if vinted_apish_key(): return vinted_apish_search(filters,sort)
-                raise
+        # Prefer the hosted search adapter when configured. Mixing a stale
+        # browser session first can turn a valid API.SH search into a slow
+        # direct failure followed by an unrelated fallback error.
         if vinted_apish_key(): return vinted_apish_search(filters,sort)
+        if vinted_manual_credentials_configured():
+            return vinted_search(filters,sort)
         return vinted_search(filters,sort)
     if platform=="Plick":
         if secret_or_env("PLICK_FEED_URL"): return json_feed_search(platform,filters)
@@ -1892,7 +1927,11 @@ def matches(item: dict[str,Any], f:dict[str,Any]) -> bool:
     def brand_norm(v):
         raw=unicodedata.normalize("NFKD",str(v or "")).casefold()
         return "".join(ch for ch in raw if ch.isalnum())
-    text=" ".join([norm(item.get(k)) for k in ("title","description","brand","size","condition","color","material","category","gender")])
+    def values(value):
+        if value is None: return []
+        if isinstance(value,(list,tuple,set)): return [str(x).strip() for x in value if str(x).strip()]
+        return [part.strip() for part in str(value).replace(";",",").split(",") if part.strip()]
+    text=" ".join(norm(item.get(k)) for k in ("title","description","brand","size","condition","color","material","category","gender","special_categories"))
     excluded=[norm(value).strip() for value in f.get("exclude_keywords",[]) if norm(value).strip()]
     if any(value in text for value in excluded): return False
     for k in ("keywords","brands","sizes","categories","conditions","colors","materials","genders","special_categories"):
@@ -1904,14 +1943,34 @@ def matches(item: dict[str,Any], f:dict[str,Any]) -> bool:
             searchable_brand=brand_norm(f"{item.get('brand') or ''} {item.get('title') or ''}")
             matched=any(brand_norm(value) in searchable_brand for value in vals if brand_norm(value))
         elif k=="sizes":
-            listed=norm(item.get("size"))
-            matched=any(norm(v) in listed or (norm(v).startswith("eu") and listed==norm(v)[2:]) for v in vals)
+            listed=brand_norm(item.get("size"))
+            matched=any(brand_norm(v) in listed or (brand_norm(v).startswith("eu") and listed==brand_norm(v)[2:]) for v in vals)
         elif k=="conditions":
             item_condition=normalize_category(item.get("condition"))
-            equivalents={"bra":{"bra","gottskick"},"gottskick":{"bra","gottskick"}}
-            matched=any(normalize_category(v) in equivalents.get(normalize_category(v),{normalize_category(v)}) and item_condition in equivalents.get(normalize_category(v),{normalize_category(v)}) for v in vals)
+            equivalents={"bra":{"bra","gottskick"},"gottskick":{"bra","gottskick"},"mycketbra":{"mycketbra","verygood"},"verygood":{"mycketbra","verygood"},"nyutanprislapp":{"nyutanprislapp","nyutanlappar","newwithouttags"},"nyutanlappar":{"nyutanprislapp","nyutanlappar","newwithouttags"},"newwithouttags":{"nyutanprislapp","nyutanlappar","newwithouttags"}}
+            matched=any(item_condition in equivalents.get(normalize_category(v),{normalize_category(v)}) for v in vals)
+        elif k=="categories":
+            item_categories=values(item.get("category"))
+            matched=any(category_matches(selected,native) for selected in vals for native in item_categories)
+        elif k=="genders":
+            def gender_family(value):
+                normalized=normalize_category(value)
+                if "unisex" in normalized: return "unisex"
+                # Check the full female forms before the male alias "men":
+                # "women" contains that substring and was misclassified.
+                if any(term in normalized for term in ("dam","kvinna","female","woman","women","womens","girl","flick")): return "female"
+                if normalized in {"herr","man","male","men","mens","menswear","boy","boys","pojke","pojkar"} or any(normalized.startswith(term) for term in ("herr","menswear","mens","male","boys","boyswear","pojkar","pojke")): return "male"
+                return None
+            native_values=values(item.get("gender"))+values(item.get("category"))
+            native_families={gender_family(value) for value in native_values}
+            native_families.discard(None)
+            requested={gender_family(value) for value in vals}
+            requested.discard(None)
+            matched=bool(native_families & requested)
         else:
-            matched=any(norm(v) in text for v in vals)
+            native_values=values(item.get({"keywords":"title","colors":"color","materials":"material","special_categories":"special_categories"}.get(k,k)))
+            if k=="keywords": native_values+=values(item.get("description"))+values(item.get("brand"))
+            matched=any(norm(value) in norm(native) for value in vals for native in native_values)
         if not matched:
             # For filters unavailable from a source, query fallback can match title text.
             modes=f.get("fallback",{}).get(k,{})
