@@ -4,6 +4,7 @@ import hmac
 import json
 import math
 import os
+import re
 import secrets
 import smtplib
 import sqlite3
@@ -165,7 +166,7 @@ def init_db():
                 id BIGSERIAL PRIMARY KEY, platform TEXT NOT NULL, endpoint TEXT NOT NULL,
                 duration_ms INTEGER NOT NULL, status_code INTEGER, error_type TEXT,
                 limit_value INTEGER, remaining_value INTEGER, retry_after TEXT, checked_at TEXT NOT NULL,
-                metric_kind TEXT NOT NULL DEFAULT 'http')""")
+                metric_kind TEXT NOT NULL DEFAULT 'http', diagnostic TEXT NOT NULL DEFAULT '')""")
             c.execute("""CREATE TABLE IF NOT EXISTS api_limits(
                 platform TEXT PRIMARY KEY, requests_per_minute INTEGER, requests_per_day INTEGER,
                 slow_threshold_ms INTEGER NOT NULL DEFAULT 5000)""")
@@ -176,6 +177,7 @@ def init_db():
             c.execute("CREATE INDEX IF NOT EXISTS idx_items_search_last_seen ON items(search_id,last_seen,id)")
             c.execute("CREATE INDEX IF NOT EXISTS idx_api_metrics_checked ON api_request_metrics(checked_at)")
             c.execute("ALTER TABLE api_request_metrics ADD COLUMN IF NOT EXISTS metric_kind TEXT NOT NULL DEFAULT 'http'")
+            c.execute("ALTER TABLE api_request_metrics ADD COLUMN IF NOT EXISTS diagnostic TEXT NOT NULL DEFAULT ''")
             c.execute("ALTER TABLE app_users ADD COLUMN IF NOT EXISTS last_active_at TEXT NOT NULL DEFAULT ''")
         bootstrap_admin()
         return
@@ -227,7 +229,7 @@ def init_db():
         c.execute("DELETE FROM connector_status WHERE platform NOT IN ("+",".join("?" for _ in PLATFORMS)+")",tuple(PLATFORMS))
         c.execute("CREATE TABLE IF NOT EXISTS app_users(id INTEGER PRIMARY KEY,code_hash TEXT UNIQUE NOT NULL,display_name TEXT NOT NULL,email TEXT NOT NULL DEFAULT '',is_admin INTEGER NOT NULL DEFAULT 0,is_active INTEGER NOT NULL DEFAULT 1,min_interval_seconds INTEGER NOT NULL DEFAULT 300,max_searches INTEGER NOT NULL DEFAULT 3,created_at TEXT NOT NULL)")
         c.execute("CREATE TABLE IF NOT EXISTS user_sessions(token_hash TEXT PRIMARY KEY,user_id INTEGER NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,expires_at TEXT NOT NULL,created_at TEXT NOT NULL)")
-        c.execute("CREATE TABLE IF NOT EXISTS api_request_metrics(id INTEGER PRIMARY KEY,platform TEXT NOT NULL,endpoint TEXT NOT NULL,duration_ms INTEGER NOT NULL,status_code INTEGER,error_type TEXT,limit_value INTEGER,remaining_value INTEGER,retry_after TEXT,checked_at TEXT NOT NULL,metric_kind TEXT NOT NULL DEFAULT 'http')")
+        c.execute("CREATE TABLE IF NOT EXISTS api_request_metrics(id INTEGER PRIMARY KEY,platform TEXT NOT NULL,endpoint TEXT NOT NULL,duration_ms INTEGER NOT NULL,status_code INTEGER,error_type TEXT,limit_value INTEGER,remaining_value INTEGER,retry_after TEXT,checked_at TEXT NOT NULL,metric_kind TEXT NOT NULL DEFAULT 'http',diagnostic TEXT NOT NULL DEFAULT '')")
         c.execute("CREATE TABLE IF NOT EXISTS api_limits(platform TEXT PRIMARY KEY,requests_per_minute INTEGER,requests_per_day INTEGER,slow_threshold_ms INTEGER NOT NULL DEFAULT 5000)")
         c.execute("CREATE INDEX IF NOT EXISTS idx_api_metrics_checked ON api_request_metrics(checked_at)")
         c.execute("CREATE INDEX IF NOT EXISTS idx_items_search_seen ON items(search_id,first_seen DESC,id DESC)")
@@ -238,6 +240,7 @@ def init_db():
             c.execute("ALTER TABLE app_users ADD COLUMN last_active_at TEXT NOT NULL DEFAULT ''")
         metrics_columns={r[1] for r in c.execute("PRAGMA table_info(api_request_metrics)")}
         if "metric_kind" not in metrics_columns: c.execute("ALTER TABLE api_request_metrics ADD COLUMN metric_kind TEXT NOT NULL DEFAULT 'http'")
+        if "diagnostic" not in metrics_columns: c.execute("ALTER TABLE api_request_metrics ADD COLUMN diagnostic TEXT NOT NULL DEFAULT ''")
         search_columns={r[1] for r in c.execute("PRAGMA table_info(searches)")}
         if "user_id" not in search_columns:
             c.execute("ALTER TABLE searches ADD COLUMN user_id INTEGER REFERENCES app_users(id)")
@@ -323,6 +326,7 @@ def api_platform_for_url(url) -> str|None:
     if host.endswith(".connector"): return host.split(".",1)[0].title()
     if host=="api.tradera.com": return "Tradera"
     if host=="api.vinted.se": return "Vinted"
+    if host=="www.vinted.se" and path in ("/","/catalog"): return "Vinted"
     if host.endswith("plick.se"): return "Plick"
     if host=="api.api.sh":
         if path.startswith("/vinted/"): return "Vinted"
@@ -357,7 +361,35 @@ def header_int(headers, *names):
     return None
 
 
-def log_api_metric(url, elapsed_ms:int, status_code:int|None, headers=None, error_type:str|None=None, metric_kind="http"):
+def safe_diagnostic_value(value:Any,limit:int=220) -> str:
+    text=str(value).replace("\r"," ").replace("\n"," ")
+    text=re.sub(r"(?i)\bBearer\s+[A-Za-z0-9._~+/-]+=*", "Bearer [redacted]", text)
+    text=re.sub(r"(?i)\b(access_token_web|anon_id|authorization|cookie|token)\b([\"']?\s*[:=]\s*[\"']?)[^\s,;&\"'}]+", r"\1\2[redacted]", text)
+    return text[:limit]
+
+
+def api_response_diagnostic(response,extra:dict[str,Any]|None=None) -> str:
+    details={}
+    headers=response.headers
+    for key in ("content-type","x-request-id","x-correlation-id","cf-ray","server","retry-after"):
+        value=headers.get(key)
+        if value: details[key]=safe_diagnostic_value(value,120)
+    if response.status_code>=400:
+        try: data=response.json()
+        except (ValueError,httpx.DecodingError): data=None
+        if isinstance(data,dict):
+            for key in ("error","error_code","code","message","detail","reason","error_description"):
+                value=data.get(key)
+                if isinstance(value,(str,int,float)): details["provider_"+key]=safe_diagnostic_value(value)
+        elif "text/html" in str(headers.get("content-type","")).casefold():
+            match=re.search(r"<title[^>]*>(.*?)</title>",response.text[:4000],re.IGNORECASE|re.DOTALL)
+            if match: details["html_title"]=safe_diagnostic_value(re.sub(r"<[^>]+>"," ",match.group(1)))
+        elif data is None and response.text.strip(): details["body_hint"]=safe_diagnostic_value(response.text.strip())
+    if extra: details.update(extra)
+    return json.dumps(details,ensure_ascii=False,separators=(",",":"))[:900] if details else ""
+
+
+def log_api_metric(url, elapsed_ms:int, status_code:int|None, headers=None, error_type:str|None=None, metric_kind="http", diagnostic:str|None=None):
     platform=api_platform_for_url(url)
     if not platform: return
     endpoint=f"{httpx.URL(str(url)).scheme}://{httpx.URL(str(url)).host}{httpx.URL(str(url)).path}"[:500]
@@ -368,8 +400,8 @@ def log_api_metric(url, elapsed_ms:int, status_code:int|None, headers=None, erro
     checked=now()
     try:
         with db() as c:
-            c.execute("INSERT INTO api_request_metrics(platform,endpoint,duration_ms,status_code,error_type,limit_value,remaining_value,retry_after,checked_at,metric_kind) VALUES(?,?,?,?,?,?,?,?,?,?)",
-                (platform,endpoint,max(0,int(elapsed_ms)),status_code,error_type,limit_value,remaining,str(retry_after)[:100] if retry_after else None,checked,metric_kind))
+            c.execute("INSERT INTO api_request_metrics(platform,endpoint,duration_ms,status_code,error_type,limit_value,remaining_value,retry_after,checked_at,metric_kind,diagnostic) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                (platform,endpoint,max(0,int(elapsed_ms)),status_code,error_type,limit_value,remaining,str(retry_after)[:100] if retry_after else None,checked,metric_kind,str(diagnostic or "")[:900]))
     except Exception as exc:
         print("api metrics:",str(exc)[:200])
 
@@ -393,7 +425,15 @@ def _tracked_httpx_request(self, method, url, *args, **kwargs):
                 if any(term in body for term in ("rate limit","rate_limit","quota exceeded","too many requests")):
                     message="quota_error"
             except Exception: pass
-        log_api_metric(url,(time.perf_counter()-started)*1000,status,response.headers,message or None)
+        extra={"http_method":str(method).upper()}
+        try:
+            parsed=httpx.URL(str(url))
+            if parsed.host=="www.vinted.se" and parsed.path=="/catalog":
+                extra["catalog_bootstrap"]=True
+                extra["cookie_names_seen"]=sorted({cookie.name for cookie in self.cookies.jar})
+        except Exception: pass
+        diagnostic=api_response_diagnostic(response,extra) if status>=400 or "catalog_bootstrap" in extra else ""
+        log_api_metric(url,(time.perf_counter()-started)*1000,status,response.headers,message or None,diagnostic=diagnostic)
         return response
     except httpx.HTTPError as exc:
         error="timeout" if isinstance(exc,httpx.TimeoutException) else "network_error"
@@ -641,9 +681,10 @@ def vinted_session():
     return VINTED_SESSION
 
 
-def vinted_headers_and_cookies(client) -> tuple[dict[str,str],dict[str,str]]:
+def vinted_headers_and_cookies(client,use_manual:bool=True) -> tuple[dict[str,str],dict[str,str]]:
     cookies=client.cookies
     manual_token,manual_anon=vinted_manual_credentials()
+    if not use_manual: manual_token=manual_anon=None
     cookie_values={cookie.name:cookie.value for cookie in cookies.jar}
     token=cookie_values.get("access_token_web") or manual_token
     anon=cookie_values.get("anon_id") or manual_anon
@@ -668,6 +709,12 @@ def vinted_headers_and_cookies(client) -> tuple[dict[str,str],dict[str,str]]:
     if missing:
         detail=f" Katalogsidan svarade HTTP {bootstrap_status}." if isinstance(bootstrap_status,int) else f" Katalogsidans startfel: {bootstrap_status}." if bootstrap_status else ""
         raise RuntimeError(f"Vinted Sverige-sessionen saknar cookie: {', '.join(missing)}.{detail}")
+    setattr(client,"_marketsearch_vinted_auth_context",{
+        "token_source":"cookie_jar" if cookie_values.get("access_token_web") else "manual_setting",
+        "anon_source":"cookie_jar" if cookie_values.get("anon_id") else "manual_setting",
+        "manual_credentials_configured":bool(vinted_manual_credentials_configured()),
+        "catalog_bootstrap_status":bootstrap_status,
+    })
     headers={"Accept":"application/json, text/plain, */*","Authorization":f"Bearer {token}","x-anon-id":anon,"Locale":"sv-SE","Origin":"https://www.vinted.se","Referer":"https://www.vinted.se/catalog","X-Requested-With":"XMLHttpRequest"}
     # Keep the jar intact so domain-scoped cookies are sent only to their host;
     # flattening it can both raise CookieConflict and leak Vinted web cookies to api.
@@ -681,12 +728,24 @@ def vinted_api_get(path: str, params: dict[str,Any]) -> dict[str,Any]:
     started=time.perf_counter()
     try:
         response=client.get(request_url,headers=headers,cookies=cookies,params=params)
+        attempt=1
+        auth_context=dict(getattr(client,"_marketsearch_vinted_auth_context",{}))
+        diagnostic=api_response_diagnostic(response,{"attempt":attempt,"auth_context":auth_context})
+        log_api_metric(request_url,(time.perf_counter()-started)*1000,response.status_code,response.headers,"auth_error" if response.status_code in (401,403) else "provider_error" if response.status_code>=400 else None,diagnostic=diagnostic)
         if response.status_code==401:
             client.cookies.clear()
             setattr(client,"_marketsearch_catalog_bootstrap_attempted",False)
-            headers,cookies=vinted_headers_and_cookies(client)
+            try:
+                headers,cookies=vinted_headers_and_cookies(client,use_manual=False)
+            except RuntimeError as refresh_exc:
+                refresh_detail=safe_diagnostic_value(refresh_exc,260)
+                log_api_metric(request_url,(time.perf_counter()-started)*1000,401,response.headers,"auth_refresh_failed",diagnostic=json.dumps({"attempt":2,"retry":"fresh_anonymous_session","refresh_error":refresh_detail},ensure_ascii=False,separators=(",",":")))
+                raise RuntimeError(f"Vinted Sverige-sessionen avvisades (HTTP 401) och kunde inte förnyas automatiskt: {refresh_detail}") from refresh_exc
+            attempt=2
+            auth_context=dict(getattr(client,"_marketsearch_vinted_auth_context",{}))
             response=client.get(request_url,headers=headers,cookies=cookies,params=params)
-        log_api_metric(request_url,(time.perf_counter()-started)*1000,response.status_code,response.headers,"auth_error" if response.status_code in (401,403) else "provider_error" if response.status_code>=400 else None)
+            diagnostic=api_response_diagnostic(response,{"attempt":attempt,"retry":"fresh_anonymous_session","auth_context":auth_context})
+            log_api_metric(request_url,(time.perf_counter()-started)*1000,response.status_code,response.headers,"auth_error" if response.status_code in (401,403) else "provider_error" if response.status_code>=400 else None,diagnostic=diagnostic)
         response.raise_for_status()
         data=response.json()
         if not isinstance(data,dict): raise RuntimeError("Vinted API returnerade ett oväntat svar.")
@@ -2300,8 +2359,8 @@ def admin_api_status(user=Depends(require_admin)):
                 SUM(CASE WHEN metric_kind='http' AND (status_code=429 OR error_type IN ('rate_limit','quota_error')) THEN 1 ELSE 0 END) AS limits
                 FROM api_request_metrics WHERE platform=? AND checked_at>=?""",(platform,day_ago)).fetchone()
             rpm=c.execute("SELECT COUNT(*) AS n FROM api_request_metrics WHERE platform=? AND metric_kind='http' AND checked_at>=?",(platform,minute_ago)).fetchone()["n"]
-            latest=c.execute("SELECT duration_ms,status_code,error_type,limit_value,remaining_value,retry_after,checked_at,endpoint FROM api_request_metrics WHERE platform=? AND metric_kind='connector' ORDER BY id DESC LIMIT 1",(platform,)).fetchone()
-            latest_request=c.execute("SELECT duration_ms,status_code,error_type,limit_value,remaining_value,retry_after,checked_at,endpoint FROM api_request_metrics WHERE platform=? AND metric_kind='http' ORDER BY id DESC LIMIT 1",(platform,)).fetchone()
+            latest=c.execute("SELECT duration_ms,status_code,error_type,limit_value,remaining_value,retry_after,checked_at,endpoint,diagnostic FROM api_request_metrics WHERE platform=? AND metric_kind='connector' ORDER BY id DESC LIMIT 1",(platform,)).fetchone()
+            latest_request=c.execute("SELECT duration_ms,status_code,error_type,limit_value,remaining_value,retry_after,checked_at,endpoint,diagnostic FROM api_request_metrics WHERE platform=? AND metric_kind='http' ORDER BY id DESC LIMIT 1",(platform,)).fetchone()
             connector_status=c.execute("SELECT state,message,checked_at FROM connector_status WHERE platform=?",(platform,)).fetchone()
             limit=c.execute("SELECT requests_per_minute,requests_per_day,slow_threshold_ms FROM api_limits WHERE platform=?",(platform,)).fetchone()
             rpm_limit=limit["requests_per_minute"] if limit else None

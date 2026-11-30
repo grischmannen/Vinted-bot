@@ -101,9 +101,13 @@ with psycopg.connect(target_url,row_factory=dict_row) as dst:
             (limit["platform"],limit.get("requests_per_minute"),limit.get("requests_per_day"),limit.get("slow_threshold_ms",5000)))
     metric_cols=source_columns("api_request_metrics")
     for metric in rows("api_request_metrics"):
-        dst.execute("""INSERT INTO api_request_metrics(platform,endpoint,duration_ms,status_code,error_type,limit_value,remaining_value,retry_after,checked_at,metric_kind)
-            VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
-            (metric["platform"],metric["endpoint"],metric["duration_ms"],metric.get("status_code"),metric.get("error_type"),metric.get("limit_value"),metric.get("remaining_value"),metric.get("retry_after"),metric["checked_at"],metric.get("metric_kind","http") if "metric_kind" in metric_cols else "http"))
+        values=(metric["platform"],metric["endpoint"],metric["duration_ms"],metric.get("status_code"),metric.get("error_type"),metric.get("limit_value"),metric.get("remaining_value"),metric.get("retry_after"),metric["checked_at"],metric.get("metric_kind","http") if "metric_kind" in metric_cols else "http")
+        if "diagnostic" in metric_cols:
+            dst.execute("""INSERT INTO api_request_metrics(platform,endpoint,duration_ms,status_code,error_type,limit_value,remaining_value,retry_after,checked_at,metric_kind,diagnostic)
+                VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",(*values,metric.get("diagnostic","")))
+        else:
+            dst.execute("""INSERT INTO api_request_metrics(platform,endpoint,duration_ms,status_code,error_type,limit_value,remaining_value,retry_after,checked_at,metric_kind)
+                VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",values)
 
     counts={"users":len(user_map),"searches":len(search_map),"items":len(item_map),"settings":len(rows("settings"))}
 src.close()
