@@ -753,19 +753,21 @@ def vinted_api_get(path: str, params: dict[str,Any]) -> dict[str,Any]:
         auth_context=dict(getattr(client,"_marketsearch_vinted_auth_context",{}))
         diagnostic=api_response_diagnostic(response,{"attempt":attempt,"auth_context":auth_context})
         log_api_metric(request_url,(time.perf_counter()-started)*1000,response.status_code,response.headers,api_http_error_type(response),diagnostic=diagnostic)
-        if response.status_code==401:
+        if response.status_code==401 or api_http_error_type(response)=="cloudflare_block":
+            rejected_status=response.status_code
+            retry_reason="http_401" if rejected_status==401 else "cloudflare_403"
             client.cookies.clear()
             setattr(client,"_marketsearch_catalog_bootstrap_attempted",False)
             try:
                 headers,cookies=vinted_headers_and_cookies(client,use_manual=False)
             except RuntimeError as refresh_exc:
                 refresh_detail=safe_diagnostic_value(refresh_exc,260)
-                log_api_metric(request_url,(time.perf_counter()-started)*1000,401,response.headers,"auth_refresh_failed",diagnostic=json.dumps({"attempt":2,"retry":"fresh_anonymous_session","refresh_error":refresh_detail},ensure_ascii=False,separators=(",",":")))
-                raise RuntimeError(f"Vinted Sverige-sessionen avvisades (HTTP 401) och kunde inte förnyas automatiskt: {refresh_detail}") from refresh_exc
+                log_api_metric(request_url,(time.perf_counter()-started)*1000,rejected_status,response.headers,"auth_refresh_failed",diagnostic=json.dumps({"attempt":2,"retry":"fresh_anonymous_session","retry_reason":retry_reason,"refresh_error":refresh_detail},ensure_ascii=False,separators=(",",":")))
+                raise RuntimeError(f"Vinted Sverige-sessionen avvisades (HTTP {rejected_status}) och kunde inte förnyas automatiskt: {refresh_detail}") from refresh_exc
             attempt=2
             auth_context=dict(getattr(client,"_marketsearch_vinted_auth_context",{}))
             response=client.get(request_url,headers=headers,cookies=cookies,params=params)
-            diagnostic=api_response_diagnostic(response,{"attempt":attempt,"retry":"fresh_anonymous_session","auth_context":auth_context})
+            diagnostic=api_response_diagnostic(response,{"attempt":attempt,"retry":"fresh_anonymous_session","retry_reason":retry_reason,"auth_context":auth_context})
             log_api_metric(request_url,(time.perf_counter()-started)*1000,response.status_code,response.headers,api_http_error_type(response),diagnostic=diagnostic)
         response.raise_for_status()
         data=response.json()
