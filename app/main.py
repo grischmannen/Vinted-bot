@@ -2108,7 +2108,10 @@ async def scheduler():
                 phase=int(fingerprint[:8],16)%max(1,interval)
                 last_poll=float(row["last_poll"] or 0)
                 due=(stamp-last_poll>=interval) if last_poll else (int(stamp)%interval>=phase)
-                if due: groups.setdefault((fingerprint,interval),[]).append(row)
+                # The remote search result does not depend on a user's polling
+                # interval. If matching searches become due in the same tick,
+                # fetch once and fan the result out to every due subscriber.
+                if due: groups.setdefault(fingerprint,[]).append(row)
             if groups:
                 await asyncio.gather(*(refresh_scheduled_group(group,stamp) for group in groups.values()))
         except Exception as e: print("scheduler:",e)
