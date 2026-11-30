@@ -332,7 +332,7 @@ def api_platform_for_url(url) -> str|None:
     # Match configured custom feeds by host without retaining their query strings.
     try:
         with db() as c:
-            rows=c.execute("SELECT key,value FROM settings WHERE key LIKE 'secret:%_FEED_URL'").fetchall()
+            rows=c.execute("SELECT key,value FROM settings WHERE key LIKE 'secret:%%_FEED_URL'").fetchall()
         for row in rows:
             name=row["key"].removeprefix("secret:")
             prefix=name.removesuffix("_FEED_URL")
@@ -2450,7 +2450,7 @@ def test_smtp(user=Depends(require_admin)):
 def read_settings(user=Depends(require_user)):
     with db() as c:
         row = c.execute("SELECT value FROM settings WHERE key='general'").fetchone()
-        configured={r[0].removeprefix("secret:") for r in c.execute("SELECT key FROM settings WHERE key LIKE 'secret:%' AND key!='secret:SMTP_PASSWORD'").fetchall()} if user["is_admin"] else set()
+        configured={r[0].removeprefix("secret:") for r in c.execute("SELECT key FROM settings WHERE key LIKE 'secret:%%' AND key!='secret:SMTP_PASSWORD'").fetchall()} if user["is_admin"] else set()
     general = GENERAL_DEFAULTS | (json.loads(row[0]) if row else {})
     return {"general":general,"email":{"recipient":user["email"],"smtp_configured":bool(email_config().get("sender"))},"user":user,"configured_keys":sorted(configured)}
 
