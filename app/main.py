@@ -1906,13 +1906,21 @@ def search_platform(platform: str, filters: dict[str, Any], sort: str = "newest"
         return grailed_search(filters,sort)
     if platform=="Vinted":
         if secret_or_env("VINTED_FEED_URL"): return json_feed_search(platform,filters)
-        # Prefer the hosted search adapter when configured. Mixing a stale
-        # browser session first can turn a valid API.SH search into a slow
-        # direct failure followed by an unrelated fallback error.
-        if vinted_apish_key(): return vinted_apish_search(filters,sort)
-        if vinted_manual_credentials_configured():
+        # Prefer Vinted's public catalog session so Vinted searches do not
+        # consume API.SH credits. Fall back to API.SH only if direct access is
+        # unavailable and a key has explicitly been configured.
+        try:
             return vinted_search(filters,sort)
-        return vinted_search(filters,sort)
+        except RuntimeError as direct_error:
+            if not vinted_apish_key():
+                raise
+            try:
+                return vinted_apish_search(filters,sort)
+            except RuntimeError as hosted_error:
+                raise RuntimeError(
+                    f"Vinteds direkta katalogsökning misslyckades ({direct_error}). "
+                    f"API.SH-reserven misslyckades ({hosted_error})."
+                ) from hosted_error
     if platform=="Plick":
         if secret_or_env("PLICK_FEED_URL"): return json_feed_search(platform,filters)
         return plick_search(filters,sort)
@@ -2466,7 +2474,7 @@ def status(user=Depends(require_user)):
     states={}
     for p in PLATFORMS:
         if p=="Tradera": states[p]="configured" if configured else "requires developer credentials"
-        elif p=="Vinted": states[p]="configured (custom feed)" if secret_or_env("VINTED_FEED_URL") else "configured (manual Vinted session)" if vinted_manual_credentials_configured() else "connected via API.SH" if vinted_apish_key() else "direct Vinted session (Render may be blocked; API.SH key recommended)"
+        elif p=="Vinted": states[p]="configured (custom feed)" if secret_or_env("VINTED_FEED_URL") else "direct Vinted catalog session (manual session configured)" if vinted_manual_credentials_configured() else "direct Vinted catalog session (API.SH fallback configured)" if vinted_apish_key() else "direct Vinted catalog session"
         elif p=="Plick": states[p]="ready (Plick Sverige)" if not secret_or_env("PLICK_FEED_URL") else "configured (custom feed)"
         elif p=="Sellpy": states[p]="ready (Sellpy Sverige)" if not secret_or_env("SELLPY_FEED_URL") else "configured (custom feed)"
         elif p=="Depop": states[p]="configured (authorized JSON feed)" if secret_or_env("DEPOP_FEED_URL") else "connected via API.SH" if secret_or_env("DEPOP_API_KEY") else "requires API.SH API key or a Depop-approved JSON search feed (direct endpoint returns HTTP 403)"
