@@ -11,7 +11,6 @@ import time
 import threading
 import unicodedata
 from email.message import EmailMessage
-from email.utils import parsedate_to_datetime
 from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -43,11 +42,6 @@ VINTED_SESSION = None
 VINTED_SESSION_LOCK = threading.Lock()
 VINTED_FACET_CACHE: dict[tuple[str,str],tuple[float,list[dict[str,Any]]]] = {}
 VINTED_CATALOG_CACHE: tuple[float,list[dict[str,Any]]] | None = None
-VINTED_APISH_CATALOG_CACHE: tuple[float,list[dict[str,Any]]] | None = None
-VINTED_APISH_REQUEST_SEMAPHORE = threading.BoundedSemaphore(2)
-VINTED_APISH_COOLDOWN_LOCK = threading.Lock()
-VINTED_APISH_COOLDOWN_UNTIL = 0.0
-VINTED_APISH_CLIENT = httpx.Client(timeout=45)
 PLICK_OPTION_CACHE: tuple[float,dict[str,list[dict[str,str]]]] | None = None
 PLICK_SIZE_OPTION_CACHE: dict[tuple[str,...],tuple[float,list[dict[str,str]]]] = {}
 SELLPY_FACET_CACHE: dict[str,tuple[float,dict[str,list[str]]]] = {}
@@ -626,76 +620,70 @@ def vinted_session():
         with VINTED_SESSION_LOCK:
             if VINTED_SESSION is None:
                 try:
-                    import logging
-                    from vinted import Vinted
-                    # The wrapper currently bootstraps Vinted's Swedish web session;
-                    # its old search method is no longer used (it calls a retired URL).
-                    VINTED_SESSION=Vinted(domain="se",language="sv-SE")
-                    VINTED_SESSION.set_log_level(logging.WARNING)
-                    logging.getLogger().setLevel(logging.WARNING)
+                    # Keep one cookie jar across the catalog-page bootstrap and API
+                    # requests. The Vinted wrapper only retains cookies from its
+                    # final homepage response, which can miss cookies set by /catalog.
+                    client=httpx.Client(
+                        follow_redirects=True,
+                        timeout=httpx.Timeout(20.0, connect=10.0),
+                        headers={
+                            "User-Agent":"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                            "Accept-Language":"sv-SE,sv;q=0.9,en-US;q=0.8,en;q=0.7",
+                            "Accept":"text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                        },
+                    )
+                    VINTED_SESSION=client
                 except Exception as exc:
                     raise RuntimeError(f"Vinted Sverige kunde inte starta en session: {exc}") from exc
     return VINTED_SESSION
 
 
 def vinted_headers_and_cookies(client) -> tuple[dict[str,str],dict[str,str]]:
-    # The wrapper returns cookies from only the final homepage response. Its
-    # cloudscraper session can also hold cookies set during redirects, so merge
-    # both jars before building the API request.
-    cookies={}
-    scraper=getattr(client,"scraper",None)
-    for jar in (getattr(scraper,"cookies",None),getattr(client,"cookies",None)):
-        if jar is not None:
-            try: cookies.update(jar.get_dict())
-            except Exception: continue
+    cookies=client.cookies
     manual_token,manual_anon=vinted_manual_credentials()
-    token=cookies.get("access_token_web") or manual_token
-    anon=cookies.get("anon_id") or manual_anon
-    if token: cookies["access_token_web"]=token
-    if anon: cookies["anon_id"]=anon
+    cookie_values={cookie.name:cookie.value for cookie in cookies.jar}
+    token=cookie_values.get("access_token_web") or manual_token
+    anon=cookie_values.get("anon_id") or manual_anon
     missing=[name for name,value in (("access_token_web",token),("anon_id",anon)) if not value]
     bootstrap_status=getattr(client,"_marketsearch_catalog_bootstrap_status",None)
     if missing and not getattr(client,"_marketsearch_catalog_bootstrap_attempted",False):
-        # Some Vinted edge responses set the anonymous API cookies on the
-        # normal catalog page rather than on the homepage/redirect response.
+        # Vinted issues anonymous API cookies when its public catalog page loads.
         setattr(client,"_marketsearch_catalog_bootstrap_attempted",True)
         response=None
         try:
-            page_headers=dict(client.headers)
-            page_headers.update({"Accept":"text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8","Referer":f"{client.base_url}/"})
-            response=scraper.get(f"{client.base_url}/catalog",headers=page_headers,proxies=getattr(client,"proxy",None),timeout=20)
+            page_headers={"Accept":"text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8","Referer":"https://www.vinted.se/"}
+            response=client.get("https://www.vinted.se/catalog",headers=page_headers)
             bootstrap_status=response.status_code
             setattr(client,"_marketsearch_catalog_bootstrap_status",bootstrap_status)
-            if response.cookies is not None: cookies.update(response.cookies.get_dict())
-            for jar in (getattr(scraper,"cookies",None),getattr(client,"cookies",None)):
-                if jar is not None:
-                    try: cookies.update(jar.get_dict())
-                    except Exception: continue
-            token=cookies.get("access_token_web") or manual_token
-            anon=cookies.get("anon_id") or manual_anon
-            if token: cookies["access_token_web"]=token
-            if anon: cookies["anon_id"]=anon
+            response.raise_for_status()
+            cookie_values={cookie.name:cookie.value for cookie in cookies.jar}
+            token=cookie_values.get("access_token_web") or manual_token
+            anon=cookie_values.get("anon_id") or manual_anon
             missing=[name for name,value in (("access_token_web",token),("anon_id",anon)) if not value]
         except Exception as exc:
             setattr(client,"_marketsearch_catalog_bootstrap_status",type(exc).__name__)
     if missing:
         detail=f" Katalogsidan svarade HTTP {bootstrap_status}." if isinstance(bootstrap_status,int) else f" Katalogsidans startfel: {bootstrap_status}." if bootstrap_status else ""
         raise RuntimeError(f"Vinted Sverige-sessionen saknar cookie: {', '.join(missing)}.{detail}")
-    headers={k:v for k,v in client.headers.items() if k.lower()!="host"}
-    headers.update({"Accept":"application/json, text/plain, */*","Authorization":f"Bearer {token}","x-anon-id":anon,"Locale":"sv-SE","Origin":"https://www.vinted.se","Referer":"https://www.vinted.se/"})
-    return headers,cookies
+    headers={"Accept":"application/json, text/plain, */*","Authorization":f"Bearer {token}","x-anon-id":anon,"Locale":"sv-SE","Origin":"https://www.vinted.se","Referer":"https://www.vinted.se/catalog","X-Requested-With":"XMLHttpRequest"}
+    # Keep the jar intact so domain-scoped cookies are sent only to their host;
+    # flattening it can both raise CookieConflict and leak Vinted web cookies to api.
+    return headers,{}
 
 
 def vinted_api_get(path: str, params: dict[str,Any]) -> dict[str,Any]:
     client=vinted_session()
     headers,cookies=vinted_headers_and_cookies(client)
+    request_url=f"https://api.vinted.se{path}"
+    started=time.perf_counter()
     try:
-        response=httpx.get(f"https://api.vinted.se{path}",headers=headers,cookies=cookies,params=params,timeout=20)
+        response=client.get(request_url,headers=headers,cookies=cookies,params=params)
         if response.status_code==401:
-            client.update_cookies()
+            client.cookies.clear()
             setattr(client,"_marketsearch_catalog_bootstrap_attempted",False)
             headers,cookies=vinted_headers_and_cookies(client)
-            response=httpx.get(f"https://api.vinted.se{path}",headers=headers,cookies=cookies,params=params,timeout=20)
+            response=client.get(request_url,headers=headers,cookies=cookies,params=params)
+        log_api_metric(request_url,(time.perf_counter()-started)*1000,response.status_code,response.headers,"auth_error" if response.status_code in (401,403) else "provider_error" if response.status_code>=400 else None)
         response.raise_for_status()
         data=response.json()
         if not isinstance(data,dict): raise RuntimeError("Vinted API returnerade ett oväntat svar.")
@@ -703,8 +691,14 @@ def vinted_api_get(path: str, params: dict[str,Any]) -> dict[str,Any]:
     except RuntimeError:
         raise
     except (httpx.HTTPError,ValueError) as exc:
+        if isinstance(exc,httpx.HTTPError) and getattr(exc,"response",None) is None:
+            log_api_metric(request_url,(time.perf_counter()-started)*1000,None,error_type="timeout" if isinstance(exc,httpx.TimeoutException) else "network_error")
         code=getattr(getattr(exc,"response",None),"status_code",None)
-        raise RuntimeError(f"Vinted Sverige API-fel{f' ({code})' if code else ''}. Kontrollera anslutningen eller försök senare.") from exc
+        detail=""
+        response=getattr(exc,"response",None)
+        if response is not None and code in (401,403,429,500,502,503,504):
+            detail={401:"sessionen avvisades",403:"åtkomsten nekades från serverns nätverk",429:"för många förfrågningar",500:"Vinted har ett serverfel",502:"Vinteds gateway svarade med fel",503:"Vinted är tillfälligt otillgängligt",504:"Vinted svarade för långsamt"}.get(code,"")
+        raise RuntimeError(f"Vinted Sverige API-fel{f' (HTTP {code})' if code else ''}{f': {detail}' if detail else '. Kontrollera serverns anslutning och försök senare.'}") from exc
 
 
 def vinted_catalogs() -> list[dict[str,Any]]:
@@ -857,191 +851,6 @@ def vinted_search(filters: dict[str,Any], sort: str = "newest") -> list[dict[str
         if url.startswith("/"): url="https://www.vinted.se"+url
         item={"platform":"Vinted","source_id":str(x["id"]),"title":str(x["title"]),"price":amount,"currency":"SEK","image":image,"url":url,"brand":first_line or None,"size":parts[0] if len(parts)>1 else None,"condition":parts[1] if len(parts)>1 else None,"color":None,"material":None,"status":"unknown","_filters_applied":applied}
         out.append(item)
-    return out
-
-
-def vinted_apish_key() -> str | None:
-    # API.SH uses one account key across platforms. Older deployments may have
-    # saved that shared key in the Depop field before Vinted had its own adapter.
-    return secret_or_env("VINTED_API_KEY") or secret_or_env("APISH_API_KEY") or secret_or_env("DEPOP_API_KEY")
-
-
-def vinted_apish_get(path: str, params: dict[str,Any], api_key: str) -> httpx.Response:
-    """Reuse connections and cap Vinted-facing concurrency across app workers."""
-    global VINTED_APISH_COOLDOWN_UNTIL
-    with VINTED_APISH_REQUEST_SEMAPHORE:
-        with VINTED_APISH_COOLDOWN_LOCK:
-            wait_seconds=max(0.0,VINTED_APISH_COOLDOWN_UNTIL-time.monotonic())
-        if wait_seconds:
-            time.sleep(wait_seconds)
-        response=VINTED_APISH_CLIENT.get(
-            f"https://api.api.sh/vinted/v1/{path}",
-            params=params,
-            headers={"Accept":"application/json","x-api-key":api_key},
-        )
-        if response.status_code in (429,503):
-            retry_after=response.headers.get("retry-after")
-            try: delay=max(0.0,float(retry_after)) if retry_after is not None else 0.0
-            except (TypeError,ValueError):
-                try:
-                    retry_at=parsedate_to_datetime(str(retry_after))
-                    if retry_at.tzinfo is None: retry_at=retry_at.replace(tzinfo=timezone.utc)
-                    delay=max(0.0,(retry_at-datetime.now(timezone.utc)).total_seconds())
-                except (TypeError,ValueError,OverflowError): delay=0.0
-            if not delay: delay=5.0 if response.status_code==429 else 15.0
-            with VINTED_APISH_COOLDOWN_LOCK:
-                VINTED_APISH_COOLDOWN_UNTIL=max(VINTED_APISH_COOLDOWN_UNTIL,time.monotonic()+min(delay,300.0))
-        response.raise_for_status()
-        return response
-
-
-def vinted_apish_catalog() -> list[dict[str,Any]]:
-    global VINTED_APISH_CATALOG_CACHE
-    api_key=vinted_apish_key()
-    if not api_key: return []
-    if not VINTED_APISH_CATALOG_CACHE or time.monotonic()-VINTED_APISH_CATALOG_CACHE[0]>=86400:
-        try:
-            response=vinted_apish_get("catalog",{"country":"SE"},api_key)
-            payload=response.json()
-            flat=[]
-            def walk(nodes,path=()):
-                for node in nodes or []:
-                    if not isinstance(node,dict) or node.get("id") is None: continue
-                    current=path+(str(node.get("title") or ""),)
-                    children=node.get("catalogs") or []
-                    flat.append({"id":str(node["id"]),"title":str(node.get("title") or ""),"label":" > ".join(part for part in current if part),"leaf":not bool(children)})
-                    walk(children,current)
-            walk(payload.get("catalogs",[]) if isinstance(payload,dict) else [])
-            VINTED_APISH_CATALOG_CACHE=(time.monotonic(),flat)
-        except (httpx.HTTPError,ValueError) as exc:
-            code=getattr(getattr(exc,"response",None),"status_code",None)
-            raise RuntimeError(f"API.SH kunde inte hämta Vinteds svenska kategorier{f' (HTTP {code})' if code else ''}: {exc}") from exc
-    return VINTED_APISH_CATALOG_CACHE[1]
-
-
-def vinted_apish_filter_payload() -> dict[str,Any]:
-    categories=vinted_apish_catalog()
-    return {"locale":"sv-SE","categories":categories,"filters":[],"options":{
-        "status":[{"id":value,"title":label,"label":label} for value,label in (("6","Ny med prislapp"),("1","Ny utan prislapp"),("2","Mycket bra"),("3","Bra"),("4","Gott skick"))],
-        "color":[],"material":[]}}
-
-
-def vinted_apish_search(filters: dict[str,Any], sort: str = "newest") -> list[dict[str,Any]]:
-    """Use API.SH's hosted Vinted connector when Render cannot bootstrap Vinted cookies."""
-    api_key=vinted_apish_key()
-    if not api_key:
-        raise RuntimeError("Vinted blockerar Render (HTTP 403). Lägg in din API.SH-nyckel under Vinted API-nyckel i Inställningar.")
-    query=" ".join(str(value).strip() for value in filters.get("keywords",[]) if str(value).strip())
-    brands=[str(value).strip() for value in filters.get("brands",[]) if str(value).strip()]
-    if not query and brands:
-        query=" ".join(brands)
-    params:dict[str,Any]={"country":"SE","sort":{"newest":"newest","cheapest":"price_asc","expensive":"price_desc"}.get(sort,"newest"),"page":1}
-    if query: params["q"]=query
-    if filters.get("price_min") not in (None,""): params["price_from"]=filters["price_min"]
-    if filters.get("price_max") not in (None,""): params["price_to"]=filters["price_max"]
-
-    status_ids=[]
-    for value in filters.get("conditions",[]):
-        label=normalize_category(value)
-        if any(word in label for word in ("utanlappar", "utanprislapp", "withouttags")): status_ids.append("1")
-        elif any(word in label for word in ("tag", "prislapp")): status_ids.append("6")
-        elif label in {"ny", "new", "newwithouttags", "nyutanlappar"}: status_ids.append("1")
-        elif any(word in label for word in ("mycketbra", "verygood")): status_ids.append("2")
-        elif label in {"bra", "good", "gottskick"}: status_ids.append("3")
-        elif any(word in label for word in ("acceptabel", "satisfactory", "slitet")): status_ids.append("4")
-    if status_ids: params["status_ids"]=",".join(dict.fromkeys(status_ids))
-
-    categories=[str(value).strip() for value in filters.get("categories",[]) if str(value).strip()]
-    gender_values=[str(value).strip() for value in filters.get("genders",[]) if str(value).strip()]
-    catalog=vinted_apish_catalog() if categories or gender_values else []
-    gender_aliases={
-        "herr":("herr","man","men","male","mens","män","pojkar"),
-        "dam":("dam","woman","women","female","womens","kvinnor","flickor"),
-        "unisex":("unisex",),
-    }
-    gender_roots=[]
-    for selected in gender_values:
-        normalized=normalize_category(selected)
-        aliases=next((items for name,items in gender_aliases.items() if normalized==normalize_category(name)),())
-        gender_roots.extend(option for option in catalog if " > " not in option["label"] and any(normalize_category(alias) in normalize_category(option["label"]) for alias in aliases))
-    gender_roots=list({option["id"]:option for option in gender_roots}.values())
-    category_options=[]
-    if categories:
-        for option in catalog:
-            if not option["leaf"] or not all(category_matches(selected,option["label"]) for selected in categories):
-                continue
-            if gender_values and gender_roots and not any(option["label"]==root["label"] or option["label"].startswith(root["label"]+" > ") for root in gender_roots):
-                continue
-            category_options.append(option)
-    catalog_ids=[option["id"] for option in category_options] if categories else [option["id"] for option in gender_roots]
-    if catalog_ids: params["catalog_ids"]=",".join(dict.fromkeys(catalog_ids))
-
-    # Some Vinted filters (for example size, color and material) are applied
-    # locally because this adapter has labels but no API.SH facet IDs for them.
-    # Anchor those searches to the top-level Vinted catalogs instead of sending
-    # an empty query that API.SH rejects.
-    local_filter_values=any(filters.get(key) for key in ("sizes","colors","materials","special_categories","conditions","categories"))
-    has_search_filter=any(key in params for key in ("price_from","price_to","status_ids","catalog_ids"))
-    if not query and local_filter_values and not has_search_filter:
-        roots=[option["id"] for option in vinted_apish_catalog() if " > " not in option["label"]]
-        if roots: params["catalog_ids"]=",".join(dict.fromkeys(roots))
-
-    # API.SH rejects an unfiltered Vinted browse with HTTP 400. Do not send
-    # empty searches (or filters this adapter cannot pass as API.SH ids).
-    if not query and not any(key in params for key in ("price_from","price_to","status_ids","catalog_ids")):
-        raise RuntimeError("Vinted API.SH kräver ett sökord/märke eller ett filter som stöds (kategori, skick eller pris). Lägg till ett sökord i bevakningen.")
-
-    try:
-        rows=[]
-        max_pages=5 if any(filters.get(key) for key in ("sizes","colors","materials","special_categories")) or (gender_values and not gender_roots) else 1
-        page=1
-        for _ in range(max_pages):
-            params["page"]=page
-            response=vinted_apish_get("search",params,api_key)
-            payload=response.json()
-            if not isinstance(payload,dict) or payload.get("success") is False:
-                raise RuntimeError(f"Vinted API.SH returnerade fel: {payload.get('error','oväntat svar') if isinstance(payload,dict) else 'oväntat svar'}")
-            batch=payload.get("items",[])
-            if not isinstance(batch,list) or not batch: break
-            rows.extend(batch)
-            next_page=payload.get("next_page")
-            if not next_page: break
-            page=int(next_page)
-    except (httpx.HTTPError,ValueError) as exc:
-        code=getattr(getattr(exc,"response",None),"status_code",None)
-        detail=""
-        response=getattr(exc,"response",None)
-        if response is not None:
-            try:
-                body=response.json()
-                detail=str(body.get("error") or "") if isinstance(body,dict) else ""
-            except ValueError:
-                detail=response.text[:240]
-        raise RuntimeError(f"Vinted API.SH-sökning misslyckades{f' (HTTP {code})' if code else ''}: {detail or exc}") from exc
-    applied=[]
-    if filters.get("keywords") and query: applied.append("keywords")
-    if not filters.get("keywords") and brands and query: applied.append("brands")
-    if categories and params.get("catalog_ids"): applied.append("categories")
-    if gender_values and gender_roots and params.get("catalog_ids"): applied.append("genders")
-    if status_ids: applied.append("conditions")
-    if filters.get("price_min") not in (None,""): applied.append("price_min")
-    if filters.get("price_max") not in (None,""): applied.append("price_max")
-    out=[]
-    seen_ids=set()
-    for item in rows:
-        if not isinstance(item,dict): continue
-        item_id=item.get("id")
-        title=str(item.get("title") or "").strip()
-        url=item.get("url")
-        if not item_id or str(item_id) in seen_ids or not title or not url: continue
-        seen_ids.add(str(item_id))
-        currency=str(item.get("currency") or "SEK").upper()
-        try:
-            amount=float(item.get("price")) if item.get("price") is not None else None
-            amount=round(amount*sek_rate(currency),2) if amount is not None else None
-        except (TypeError,ValueError): amount=None
-        images=item.get("images") or []
-        out.append({"platform":"Vinted","source_id":str(item_id),"title":title,"price":amount,"currency":"SEK","image":item.get("image") or (images[0] if images else None),"url":str(url),"brand":item.get("brand"),"size":item.get("size"),"condition":item.get("condition"),"color":item.get("color"),"material":item.get("material"),"category":item.get("category"),"status":"unknown","_filters_applied":applied})
     return out
 
 
@@ -1906,21 +1715,7 @@ def search_platform(platform: str, filters: dict[str, Any], sort: str = "newest"
         return grailed_search(filters,sort)
     if platform=="Vinted":
         if secret_or_env("VINTED_FEED_URL"): return json_feed_search(platform,filters)
-        # Prefer Vinted's public catalog session so Vinted searches do not
-        # consume API.SH credits. Fall back to API.SH only if direct access is
-        # unavailable and a key has explicitly been configured.
-        try:
-            return vinted_search(filters,sort)
-        except RuntimeError as direct_error:
-            if not vinted_apish_key():
-                raise
-            try:
-                return vinted_apish_search(filters,sort)
-            except RuntimeError as hosted_error:
-                raise RuntimeError(
-                    f"Vinteds direkta katalogsökning misslyckades ({direct_error}). "
-                    f"API.SH-reserven misslyckades ({hosted_error})."
-                ) from hosted_error
+        return vinted_search(filters,sort)
     if platform=="Plick":
         if secret_or_env("PLICK_FEED_URL"): return json_feed_search(platform,filters)
         return plick_search(filters,sort)
@@ -2374,12 +2169,6 @@ async def refresh(sid:int,user=Depends(require_user)):
 def vinted_filter_options_api(query:str="",categories:str="",user=Depends(require_user)):
     try:
         selected=[x.strip() for x in categories.split("||") if x.strip()]
-        if vinted_apish_key() and not vinted_manual_credentials_configured(): return vinted_apish_filter_payload()
-        if vinted_manual_credentials_configured():
-            try: return vinted_filter_payload(query[:160],selected)
-            except RuntimeError:
-                if vinted_apish_key(): return vinted_apish_filter_payload()
-                raise
         return vinted_filter_payload(query[:160],selected)
     except RuntimeError as exc:
         raise HTTPException(502,str(exc)) from exc
@@ -2403,13 +2192,7 @@ def market_filter_options_api(markets:str="",query:str="",categories:str="",user
                 seen.add(label.casefold())
     try:
         if "Vinted" in wanted:
-            if vinted_manual_credentials_configured():
-                try: v=vinted_filter_payload(query[:160],selected_categories)
-                except RuntimeError:
-                    if not vinted_apish_key(): raise
-                    v=vinted_apish_filter_payload()
-            else:
-                v=vinted_apish_filter_payload() if vinted_apish_key() else vinted_filter_payload(query[:160],selected_categories)
+            v=vinted_filter_payload(query[:160],selected_categories)
             raw_categories.extend({"platform":"Vinted",**item} for item in v.get("categories",[]) if item.get("leaf"))
             for code,target in (("size","size"),("status","status"),("color","color"),("material","material")):
                 add_option= v.get("options",{}).get(code,[])
@@ -2474,7 +2257,7 @@ def status(user=Depends(require_user)):
     states={}
     for p in PLATFORMS:
         if p=="Tradera": states[p]="configured" if configured else "requires developer credentials"
-        elif p=="Vinted": states[p]="configured (custom feed)" if secret_or_env("VINTED_FEED_URL") else "direct Vinted catalog session (manual session configured)" if vinted_manual_credentials_configured() else "direct Vinted catalog session (API.SH fallback configured)" if vinted_apish_key() else "direct Vinted catalog session"
+        elif p=="Vinted": states[p]="configured (custom feed)" if secret_or_env("VINTED_FEED_URL") else "direct Vinted catalog session (manual session configured)" if vinted_manual_credentials_configured() else "direct Vinted catalog session"
         elif p=="Plick": states[p]="ready (Plick Sverige)" if not secret_or_env("PLICK_FEED_URL") else "configured (custom feed)"
         elif p=="Sellpy": states[p]="ready (Sellpy Sverige)" if not secret_or_env("SELLPY_FEED_URL") else "configured (custom feed)"
         elif p=="Depop": states[p]="configured (authorized JSON feed)" if secret_or_env("DEPOP_FEED_URL") else "connected via API.SH" if secret_or_env("DEPOP_API_KEY") else "requires API.SH API key or a Depop-approved JSON search feed (direct endpoint returns HTTP 403)"
