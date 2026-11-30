@@ -1009,12 +1009,12 @@ def plick_search(filters:dict[str,Any],sort:str="newest") -> list[dict[str,Any]]
             mapped_count=0
             for value in values:
                 plain=norm(value.split(">")[-1])
-                matches=[opt for opt in options[source_key] if (category_matches(value,opt["title"]) if key=="categories" else norm(opt["title"])==plain)]
+                matched_options=[opt for opt in options[source_key] if (category_matches(value,opt["title"]) if key=="categories" else norm(opt["title"])==plain)]
                 if key=="sizes" and plain.startswith("eu"):
                     size_num=plain[2:]
-                    matches=[opt for opt in options[source_key] if norm(opt["title"])==size_num]
-                if matches: mapped_count+=1
-                mapped.extend(opt["id"] for opt in matches)
+                    matched_options=[opt for opt in options[source_key] if norm(opt["title"])==size_num]
+                if matched_options: mapped_count+=1
+                mapped.extend(opt["id"] for opt in matched_options)
             mapped=list(dict.fromkeys(mapped))
             if mapped:
                 pname="category_id[]" if key=="categories" else "size_ids[]"
