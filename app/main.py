@@ -170,6 +170,12 @@ def init_db():
             c.execute("""CREATE TABLE IF NOT EXISTS api_limits(
                 platform TEXT PRIMARY KEY, requests_per_minute INTEGER, requests_per_day INTEGER,
                 slow_threshold_ms INTEGER NOT NULL DEFAULT 5000)""")
+            c.execute("""CREATE TABLE IF NOT EXISTS api_failure_logs(
+                id BIGSERIAL PRIMARY KEY, platform TEXT NOT NULL, endpoint TEXT NOT NULL,
+                occurred_at TEXT NOT NULL, duration_ms INTEGER NOT NULL, status_code INTEGER,
+                error_type TEXT NOT NULL, diagnostic TEXT NOT NULL DEFAULT '')""")
+            c.execute("CREATE INDEX IF NOT EXISTS idx_api_failure_logs_order ON api_failure_logs(id DESC)")
+            c.execute("CREATE INDEX IF NOT EXISTS idx_api_failure_logs_platform_id ON api_failure_logs(platform,id DESC)")
             c.execute("CREATE INDEX IF NOT EXISTS idx_searches_due ON searches(last_poll,interval_seconds)")
             c.execute("CREATE INDEX IF NOT EXISTS idx_items_search_seen ON items(search_id,first_seen)")
             c.execute("CREATE INDEX IF NOT EXISTS idx_items_search_status_seen ON items(search_id,status,first_seen DESC,id DESC)")
@@ -230,6 +236,9 @@ def init_db():
         c.execute("CREATE TABLE IF NOT EXISTS app_users(id INTEGER PRIMARY KEY,code_hash TEXT UNIQUE NOT NULL,display_name TEXT NOT NULL,email TEXT NOT NULL DEFAULT '',is_admin INTEGER NOT NULL DEFAULT 0,is_active INTEGER NOT NULL DEFAULT 1,min_interval_seconds INTEGER NOT NULL DEFAULT 300,max_searches INTEGER NOT NULL DEFAULT 3,created_at TEXT NOT NULL)")
         c.execute("CREATE TABLE IF NOT EXISTS user_sessions(token_hash TEXT PRIMARY KEY,user_id INTEGER NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,expires_at TEXT NOT NULL,created_at TEXT NOT NULL)")
         c.execute("CREATE TABLE IF NOT EXISTS api_request_metrics(id INTEGER PRIMARY KEY,platform TEXT NOT NULL,endpoint TEXT NOT NULL,duration_ms INTEGER NOT NULL,status_code INTEGER,error_type TEXT,limit_value INTEGER,remaining_value INTEGER,retry_after TEXT,checked_at TEXT NOT NULL,metric_kind TEXT NOT NULL DEFAULT 'http',diagnostic TEXT NOT NULL DEFAULT '')")
+        c.execute("CREATE TABLE IF NOT EXISTS api_failure_logs(id INTEGER PRIMARY KEY,platform TEXT NOT NULL,endpoint TEXT NOT NULL,occurred_at TEXT NOT NULL,duration_ms INTEGER NOT NULL,status_code INTEGER,error_type TEXT NOT NULL,diagnostic TEXT NOT NULL DEFAULT '')")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_api_failure_logs_order ON api_failure_logs(id DESC)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_api_failure_logs_platform_id ON api_failure_logs(platform,id DESC)")
         c.execute("CREATE TABLE IF NOT EXISTS api_limits(platform TEXT PRIMARY KEY,requests_per_minute INTEGER,requests_per_day INTEGER,slow_threshold_ms INTEGER NOT NULL DEFAULT 5000)")
         c.execute("CREATE INDEX IF NOT EXISTS idx_api_metrics_checked ON api_request_metrics(checked_at)")
         c.execute("CREATE INDEX IF NOT EXISTS idx_items_search_seen ON items(search_id,first_seen DESC,id DESC)")
@@ -389,7 +398,7 @@ def api_response_diagnostic(response,extra:dict[str,Any]|None=None) -> str:
     return json.dumps(details,ensure_ascii=False,separators=(",",":"))[:900] if details else ""
 
 
-def log_api_metric(url, elapsed_ms:int, status_code:int|None, headers=None, error_type:str|None=None, metric_kind="http", diagnostic:str|None=None):
+def log_api_metric(url, elapsed_ms:int, status_code:int|None, headers=None, error_type:str|None=None, metric_kind="http", diagnostic:str|None=None, record_failure:bool=True):
     platform=api_platform_for_url(url)
     if not platform: return
     endpoint=f"{httpx.URL(str(url)).scheme}://{httpx.URL(str(url)).host}{httpx.URL(str(url)).path}"[:500]
@@ -402,6 +411,9 @@ def log_api_metric(url, elapsed_ms:int, status_code:int|None, headers=None, erro
         with db() as c:
             c.execute("INSERT INTO api_request_metrics(platform,endpoint,duration_ms,status_code,error_type,limit_value,remaining_value,retry_after,checked_at,metric_kind,diagnostic) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                 (platform,endpoint,max(0,int(elapsed_ms)),status_code,error_type,limit_value,remaining,str(retry_after)[:100] if retry_after else None,checked,metric_kind,str(diagnostic or "")[:900]))
+            if record_failure and (error_type is not None or (status_code is not None and status_code>=400)):
+                c.execute("INSERT INTO api_failure_logs(platform,endpoint,occurred_at,duration_ms,status_code,error_type,diagnostic) VALUES(?,?,?,?,?,?,?)",
+                    (platform,endpoint,checked,max(0,int(elapsed_ms)),status_code,error_type or "provider_error",str(diagnostic or "")[:900]))
     except Exception as exc:
         print("api metrics:",str(exc)[:200])
 
@@ -433,11 +445,13 @@ def _tracked_httpx_request(self, method, url, *args, **kwargs):
                 extra["cookie_names_seen"]=sorted({cookie.name for cookie in self.cookies.jar})
         except Exception: pass
         diagnostic=api_response_diagnostic(response,extra) if status>=400 or "catalog_bootstrap" in extra else ""
-        log_api_metric(url,(time.perf_counter()-started)*1000,status,response.headers,message or None,diagnostic=diagnostic)
+        save_failure=httpx.URL(str(url)).host!="api.vinted.se"
+        log_api_metric(url,(time.perf_counter()-started)*1000,status,response.headers,message or None,diagnostic=diagnostic,record_failure=save_failure)
         return response
     except httpx.HTTPError as exc:
         error="timeout" if isinstance(exc,httpx.TimeoutException) else "network_error"
-        log_api_metric(url,(time.perf_counter()-started)*1000,None,error_type=error)
+        save_failure=httpx.URL(str(url)).host!="api.vinted.se"
+        log_api_metric(url,(time.perf_counter()-started)*1000,None,error_type=error,record_failure=save_failure)
         raise
 
 
@@ -2382,6 +2396,21 @@ def admin_api_status(user=Depends(require_admin)):
                 "connector_message":connector_status["message"] if connector_status and connector_status["state"]=="error" else None,
                 "connector_checked_at":connector_status["checked_at"] if connector_status else None})
     return {"providers":results}
+
+
+@app.get("/api/admin/api-failures")
+def admin_api_failures(limit:int=100,offset:int=0,platform:str="",user=Depends(require_admin)):
+    if limit<1 or limit>100: raise HTTPException(400,"Sidstorleken måste vara mellan 1 och 100.")
+    if offset<0 or offset>10_000_000: raise HTTPException(400,"Ogiltig sidposition.")
+    platform=platform.strip()
+    if platform and platform not in {*PLATFORMS,"Frankfurter","API.SH"}:
+        raise HTTPException(400,"Okänd API-källa.")
+    where=" WHERE platform=?" if platform else ""
+    params=(platform,) if platform else ()
+    with db() as c:
+        total=c.execute("SELECT COUNT(*) AS n FROM api_failure_logs"+where,params).fetchone()["n"]
+        rows=c.execute("SELECT id,platform,endpoint,occurred_at,duration_ms,status_code,error_type,diagnostic FROM api_failure_logs"+where+" ORDER BY id DESC LIMIT ? OFFSET ?",(*params,limit,offset)).fetchall()
+    return {"total":int(total),"limit":limit,"offset":offset,"failures":[dict(row) for row in rows]}
 
 
 @app.put("/api/admin/api-limits")
