@@ -398,6 +398,19 @@ def api_response_diagnostic(response,extra:dict[str,Any]|None=None) -> str:
     return json.dumps(details,ensure_ascii=False,separators=(",",":"))[:900] if details else ""
 
 
+def api_http_error_type(response) -> str|None:
+    status=response.status_code
+    if status==401: return "auth_error"
+    if status==403:
+        headers=response.headers
+        if headers.get("cf-ray") and ("cloudflare" in str(headers.get("server","")).casefold() or "text/html" in str(headers.get("content-type","")).casefold()):
+            return "cloudflare_block"
+        return "access_denied"
+    if status==429: return "rate_limit"
+    if status>=400: return "provider_error"
+    return None
+
+
 def log_api_metric(url, elapsed_ms:int, status_code:int|None, headers=None, error_type:str|None=None, metric_kind="http", diagnostic:str|None=None, record_failure:bool=True):
     platform=api_platform_for_url(url)
     if not platform: return
@@ -424,14 +437,8 @@ def _tracked_httpx_request(self, method, url, *args, **kwargs):
     try:
         response=_HTTPX_CLIENT_REQUEST(self,method,url,*args,**kwargs)
         status=response.status_code
-        message=""
-        if status==429:
-            message="rate_limit"
-        elif status in (401,403):
-            message="auth_error"
-        elif status>=400:
-            message="provider_error"
-        else:
+        message=api_http_error_type(response) or ""
+        if status<400 and not message:
             try:
                 body=response.text[:1000].casefold()
                 if any(term in body for term in ("rate limit","rate_limit","quota exceeded","too many requests")):
@@ -745,7 +752,7 @@ def vinted_api_get(path: str, params: dict[str,Any]) -> dict[str,Any]:
         attempt=1
         auth_context=dict(getattr(client,"_marketsearch_vinted_auth_context",{}))
         diagnostic=api_response_diagnostic(response,{"attempt":attempt,"auth_context":auth_context})
-        log_api_metric(request_url,(time.perf_counter()-started)*1000,response.status_code,response.headers,"auth_error" if response.status_code in (401,403) else "provider_error" if response.status_code>=400 else None,diagnostic=diagnostic)
+        log_api_metric(request_url,(time.perf_counter()-started)*1000,response.status_code,response.headers,api_http_error_type(response),diagnostic=diagnostic)
         if response.status_code==401:
             client.cookies.clear()
             setattr(client,"_marketsearch_catalog_bootstrap_attempted",False)
@@ -759,7 +766,7 @@ def vinted_api_get(path: str, params: dict[str,Any]) -> dict[str,Any]:
             auth_context=dict(getattr(client,"_marketsearch_vinted_auth_context",{}))
             response=client.get(request_url,headers=headers,cookies=cookies,params=params)
             diagnostic=api_response_diagnostic(response,{"attempt":attempt,"retry":"fresh_anonymous_session","auth_context":auth_context})
-            log_api_metric(request_url,(time.perf_counter()-started)*1000,response.status_code,response.headers,"auth_error" if response.status_code in (401,403) else "provider_error" if response.status_code>=400 else None,diagnostic=diagnostic)
+            log_api_metric(request_url,(time.perf_counter()-started)*1000,response.status_code,response.headers,api_http_error_type(response),diagnostic=diagnostic)
         response.raise_for_status()
         data=response.json()
         if not isinstance(data,dict): raise RuntimeError("Vinted API returnerade ett oväntat svar.")
@@ -773,7 +780,8 @@ def vinted_api_get(path: str, params: dict[str,Any]) -> dict[str,Any]:
         detail=""
         response=getattr(exc,"response",None)
         if response is not None and code in (401,403,429,500,502,503,504):
-            detail={401:"sessionen avvisades",403:"åtkomsten nekades från serverns nätverk",429:"för många förfrågningar",500:"Vinted har ett serverfel",502:"Vinteds gateway svarade med fel",503:"Vinted är tillfälligt otillgängligt",504:"Vinted svarade för långsamt"}.get(code,"")
+            cloudflare_block=code==403 and bool(response.headers.get("cf-ray")) and ("cloudflare" in str(response.headers.get("server","")).casefold() or "text/html" in str(response.headers.get("content-type","")).casefold())
+            detail="Cloudflare blockerade anropet innan Vinted API svarade; det bekräftar inte i sig att sessionstoken är ogiltig." if cloudflare_block else {401:"sessionen avvisades",403:"åtkomsten nekades från serverns nätverk",429:"för många förfrågningar",500:"Vinted har ett serverfel",502:"Vinteds gateway svarade med fel",503:"Vinted är tillfälligt otillgängligt",504:"Vinted svarade för långsamt"}.get(code,"")
         raise RuntimeError(f"Vinted Sverige API-fel{f' (HTTP {code})' if code else ''}{f': {detail}' if detail else '. Kontrollera serverns anslutning och försök senare.'}") from exc
 
 
