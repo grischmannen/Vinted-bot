@@ -176,6 +176,7 @@ def init_db():
             c.execute("CREATE INDEX IF NOT EXISTS idx_items_search_last_seen ON items(search_id,last_seen,id)")
             c.execute("CREATE INDEX IF NOT EXISTS idx_api_metrics_checked ON api_request_metrics(checked_at)")
             c.execute("ALTER TABLE api_request_metrics ADD COLUMN IF NOT EXISTS metric_kind TEXT NOT NULL DEFAULT 'http'")
+            c.execute("ALTER TABLE app_users ADD COLUMN IF NOT EXISTS last_active_at TEXT NOT NULL DEFAULT ''")
         bootstrap_admin()
         return
 
@@ -233,6 +234,8 @@ def init_db():
         c.execute("CREATE INDEX IF NOT EXISTS idx_items_search_status_seen ON items(search_id,status,first_seen DESC,id DESC)")
         c.execute("CREATE INDEX IF NOT EXISTS idx_items_search_status_price ON items(search_id,status,price,id)")
         c.execute("CREATE INDEX IF NOT EXISTS idx_items_search_last_seen ON items(search_id,last_seen,id)")
+        if "last_active_at" not in {r[1] for r in c.execute("PRAGMA table_info(app_users)")}:
+            c.execute("ALTER TABLE app_users ADD COLUMN last_active_at TEXT NOT NULL DEFAULT ''")
         metrics_columns={r[1] for r in c.execute("PRAGMA table_info(api_request_metrics)")}
         if "metric_kind" not in metrics_columns: c.execute("ALTER TABLE api_request_metrics ADD COLUMN metric_kind TEXT NOT NULL DEFAULT 'http'")
         search_columns={r[1] for r in c.execute("PRAGMA table_info(searches)")}
@@ -1828,8 +1831,9 @@ def record_items(search_id:int,items:list[dict[str,Any]],queue_email:bool=True,e
         stamp=now()
         enabled=False
         if queue_email:
-            search=c.execute("SELECT email_notifications_enabled FROM searches WHERE id=?",(search_id,)).fetchone()
-            enabled=bool(search and search[0])
+            search=c.execute("""SELECT s.email_notifications_enabled,u.email FROM searches s
+                JOIN app_users u ON u.id=s.user_id WHERE s.id=?""",(search_id,)).fetchone()
+            enabled=bool(search and search["email_notifications_enabled"] and str(search["email"] or "").strip())
         for item in items:
             key=(search_id,item["platform"],item["source_id"])
             if item.get("status")=="sold":
@@ -1961,7 +1965,10 @@ async def scheduler():
     while True:
         try:
             with db() as c:
-                rows=[dict(r) for r in c.execute("SELECT s.*,u.min_interval_seconds FROM searches s JOIN app_users u ON u.id=s.user_id WHERE u.is_active=1")]
+                active_cutoff=(datetime.now(timezone.utc)-timedelta(seconds=120)).isoformat()
+                rows=[dict(r) for r in c.execute("""SELECT s.*,u.min_interval_seconds,u.email,u.last_active_at FROM searches s
+                    JOIN app_users u ON u.id=s.user_id WHERE u.is_active=1
+                    AND ((s.email_notifications_enabled=1 AND trim(u.email)<>'') OR u.last_active_at>?)""",(active_cutoff,))]
             stamp=datetime.now(timezone.utc).timestamp()
             if stamp-LAST_METRIC_PRUNE>3600:
                 with db() as c: c.execute("DELETE FROM api_request_metrics WHERE checked_at<?",((datetime.now(timezone.utc)-timedelta(days=30)).isoformat(),))
@@ -2050,6 +2057,13 @@ def logout(request:Request,response:Response):
 @app.get("/api/auth/me")
 def who_am_i(user=Depends(require_user)):
     return user
+
+
+@app.post("/api/auth/presence")
+def update_presence(user=Depends(require_user)):
+    with db() as c:
+        c.execute("UPDATE app_users SET last_active_at=? WHERE id=?",(now(),user["id"]))
+    return {"ok":True}
 
 
 @app.get("/",response_class=HTMLResponse)
