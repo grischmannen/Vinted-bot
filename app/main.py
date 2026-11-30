@@ -1162,7 +1162,12 @@ def plick_search(filters:dict[str,Any],sort:str="newest") -> list[dict[str,Any]]
                         price_text=price_node.get_text(" ",strip=True) if price_node else ""
                         match=re.search(r"[0-9][0-9\s\u00a0]*(?:[,.][0-9]{1,2})?",price_text)
                         price=float(match.group(0).replace(" ","").replace("\u00a0","").replace(",",".")) if match else None
-                        out.append({"platform":"Plick","source_id":source_id,"title":title,"price":price,"currency":"SEK","image":image_tag.get("src") if image_tag else None,"url":urljoin("https://plick.se",href),"brand":brand,"size":pieces[0] if pieces else None,"condition":pieces[1] if len(pieces)>1 else None,"color":None,"material":None,"category":href.strip("/").split("/")[0],"status":"unknown","_filters_applied":applied})
+                        candidate={"platform":"Plick","source_id":source_id,"title":title,"price":price,"currency":"SEK","image":image_tag.get("src") if image_tag else None,"url":urljoin("https://plick.se",href),"brand":brand,"size":pieces[0] if pieces else None,"condition":pieces[1] if len(pieces)>1 else None,"color":None,"material":None,"category":href.strip("/").split("/")[0],"status":"unknown","_filters_applied":applied}
+                        # Filter before applying the result cap. Previously the
+                        # first 96 broad keyword hits could crowd out every
+                        # matching brand/size/gender/price result and prevent
+                        # later OR keywords (e.g. "denim") from being queried.
+                        if matches(candidate,filters): out.append(candidate)
                     if len(out)>=96: break
                 if len(out)>=96: break
         return out
