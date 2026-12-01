@@ -137,6 +137,7 @@ def init_db():
             c.execute("""CREATE TABLE IF NOT EXISTS app_users(
                 id BIGSERIAL PRIMARY KEY, code_hash TEXT UNIQUE NOT NULL, display_name TEXT NOT NULL,
                 email TEXT NOT NULL DEFAULT '', is_admin INTEGER NOT NULL DEFAULT 0,
+                email_digest_last_attempt_at TEXT NOT NULL DEFAULT '',
                 is_active INTEGER NOT NULL DEFAULT 1, min_interval_seconds INTEGER NOT NULL DEFAULT 300,
                 max_searches INTEGER NOT NULL DEFAULT 3, created_at TEXT NOT NULL)""")
             c.execute("""CREATE TABLE IF NOT EXISTS user_sessions(
@@ -185,6 +186,7 @@ def init_db():
             c.execute("ALTER TABLE api_request_metrics ADD COLUMN IF NOT EXISTS metric_kind TEXT NOT NULL DEFAULT 'http'")
             c.execute("ALTER TABLE api_request_metrics ADD COLUMN IF NOT EXISTS diagnostic TEXT NOT NULL DEFAULT ''")
             c.execute("ALTER TABLE app_users ADD COLUMN IF NOT EXISTS last_active_at TEXT NOT NULL DEFAULT ''")
+            c.execute("ALTER TABLE app_users ADD COLUMN IF NOT EXISTS email_digest_last_attempt_at TEXT NOT NULL DEFAULT ''")
         bootstrap_admin()
         return
 
@@ -233,7 +235,9 @@ def init_db():
         for prefix in unsupported_prefixes:
             c.execute("DELETE FROM settings WHERE key LIKE ?",(f"secret:{prefix}_%",))
         c.execute("DELETE FROM connector_status WHERE platform NOT IN ("+",".join("?" for _ in PLATFORMS)+")",tuple(PLATFORMS))
-        c.execute("CREATE TABLE IF NOT EXISTS app_users(id INTEGER PRIMARY KEY,code_hash TEXT UNIQUE NOT NULL,display_name TEXT NOT NULL,email TEXT NOT NULL DEFAULT '',is_admin INTEGER NOT NULL DEFAULT 0,is_active INTEGER NOT NULL DEFAULT 1,min_interval_seconds INTEGER NOT NULL DEFAULT 300,max_searches INTEGER NOT NULL DEFAULT 3,created_at TEXT NOT NULL)")
+        c.execute("CREATE TABLE IF NOT EXISTS app_users(id INTEGER PRIMARY KEY,code_hash TEXT UNIQUE NOT NULL,display_name TEXT NOT NULL,email TEXT NOT NULL DEFAULT '',is_admin INTEGER NOT NULL DEFAULT 0,is_active INTEGER NOT NULL DEFAULT 1,min_interval_seconds INTEGER NOT NULL DEFAULT 300,max_searches INTEGER NOT NULL DEFAULT 3,created_at TEXT NOT NULL,email_digest_last_attempt_at TEXT NOT NULL DEFAULT '')")
+        if "email_digest_last_attempt_at" not in {r[1] for r in c.execute("PRAGMA table_info(app_users)")}:
+            c.execute("ALTER TABLE app_users ADD COLUMN email_digest_last_attempt_at TEXT NOT NULL DEFAULT ''")
         c.execute("CREATE TABLE IF NOT EXISTS user_sessions(token_hash TEXT PRIMARY KEY,user_id INTEGER NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,expires_at TEXT NOT NULL,created_at TEXT NOT NULL)")
         c.execute("CREATE TABLE IF NOT EXISTS api_request_metrics(id INTEGER PRIMARY KEY,platform TEXT NOT NULL,endpoint TEXT NOT NULL,duration_ms INTEGER NOT NULL,status_code INTEGER,error_type TEXT,limit_value INTEGER,remaining_value INTEGER,retry_after TEXT,checked_at TEXT NOT NULL,metric_kind TEXT NOT NULL DEFAULT 'http',diagnostic TEXT NOT NULL DEFAULT '')")
         c.execute("CREATE TABLE IF NOT EXISTS api_failure_logs(id INTEGER PRIMARY KEY,platform TEXT NOT NULL,endpoint TEXT NOT NULL,occurred_at TEXT NOT NULL,duration_ms INTEGER NOT NULL,status_code INTEGER,error_type TEXT NOT NULL,diagnostic TEXT NOT NULL DEFAULT '')")
@@ -1963,14 +1967,11 @@ async def refresh_search_group(searches:list[dict[str,Any]],suppress_email:bool=
             log_api_metric(f"https://{platform.casefold()}.connector/search",(time.perf_counter()-started)*1000,None,error_type="connector_error",metric_kind="connector")
             print("connector:",exc)
             with db() as c: c.execute("INSERT INTO connector_status VALUES(?,?,?,?) ON CONFLICT(platform) DO UPDATE SET state=excluded.state,message=excluded.message,checked_at=excluded.checked_at",(platform,"error",str(exc)[:500],now()))
-    if not suppress_email:
-        for search in searches:
-            if float(search.get("last_poll") or 0): await asyncio.to_thread(dispatch_email_outbox,search["id"])
-
-
 async def refresh_search(search_id:int,suppress_email:bool=False):
     with db() as c: row=c.execute("SELECT * FROM searches WHERE id=?",(search_id,)).fetchone()
-    if row: await refresh_search_group([dict(row)],suppress_email)
+    if row:
+        await refresh_search_group([dict(row)],suppress_email)
+        if not suppress_email: await asyncio.to_thread(dispatch_due_email_digests)
 
 
 async def refresh_scheduled_group(searches:list[dict[str,Any]],polled_at:float):
@@ -2003,15 +2004,30 @@ def email_config():
         except (InvalidToken,ValueError): config={}
     else: config={}
     config["password_configured"]=bool(get_secret("SMTP_PASSWORD"))
+    config["resend_api_key_configured"]=bool(secret_or_env("RESEND_API_KEY"))
+    config["resend_sender_configured"]=bool(secret_or_env("RESEND_FROM_EMAIL"))
     return config
 
 
 def send_email(recipient:str,subject:str,body:str):
     conf=email_config()
+    resend_key=secret_or_env("RESEND_API_KEY")
+    if resend_key:
+        sender=(secret_or_env("RESEND_FROM_EMAIL") or conf.get("sender") or "").strip()
+        if not sender: raise RuntimeError("Ange en avsändaradress som är verifierad hos Resend.")
+        try:
+            response=httpx.post("https://api.resend.com/emails",headers={"Authorization":f"Bearer {resend_key}","Content-Type":"application/json"},json={"from":sender,"to":[recipient],"subject":subject,"text":body},timeout=20)
+        except httpx.HTTPError as exc:
+            raise RuntimeError(f"Resend kunde inte nås via HTTPS: {exc}") from exc
+        if response.status_code>=400:
+            try: detail=response.json().get("message") or response.json().get("name") or response.text
+            except (ValueError,AttributeError): detail=response.text
+            raise RuntimeError(f"Resend API HTTP {response.status_code}: {str(detail)[:220]}")
+        return
     host=conf.get("host","").strip(); port=int(conf.get("port",587))
     username=conf.get("username","").strip(); password=get_secret("SMTP_PASSWORD") or ""
     sender=conf.get("sender","").strip()
-    if not host or not sender: raise RuntimeError("Administratören måste konfigurera SMTP-server och avsändaradress.")
+    if not host or not sender: raise RuntimeError("Konfigurera Resend API eller SMTP-server och avsändaradress.")
     msg=EmailMessage(); msg["Subject"]=subject; msg["From"]=sender; msg["To"]=recipient; msg.set_content(body)
     mode=conf.get("security","ssl")
     if mode=="ssl":
@@ -2026,27 +2042,63 @@ def send_email(recipient:str,subject:str,body:str):
             smtp.send_message(msg)
 
 
-def dispatch_email_outbox(search_id:int):
-    conf=email_config()
+def dispatch_due_email_digests():
+    """Send one digest per user, throttled by that user's shortest enabled interval."""
+    stamp=now()
+    current=datetime.fromisoformat(stamp)
+    ready=[]
     with db() as c:
-        search=c.execute("SELECT s.name,s.email_notifications_enabled,u.email FROM searches s JOIN app_users u ON u.id=s.user_id WHERE s.id=?",(search_id,)).fetchone()
-        if not search or not search["email_notifications_enabled"] or not search["email"]: return
-        if not conf.get("sender") or (conf.get("username") and not conf.get("password_configured")): return
-        rows=c.execute("SELECT o.id,i.title,i.price,i.platform,i.url FROM email_outbox o JOIN items i ON i.id=o.item_id WHERE o.search_id=? AND o.sent_at IS NULL ORDER BY o.id LIMIT 100",(search_id,)).fetchall()
-    if not rows:return
-    lines=[f"Nya annonser för bevakningen {search['name']}:",""]
-    for row in rows:
-        price="Pris saknas" if row["price"] is None else f"{row['price']:g} kr"
-        lines.extend([f"{row['title']} — {price} ({row['platform']})",row["url"],""])
-    try:
-        send_email(search["email"],f"{len(rows)} nya annonser: {search['name']}","\n".join(lines))
-    except Exception as exc:
+        users=c.execute("""SELECT u.id,u.email,u.min_interval_seconds,u.email_digest_last_attempt_at,
+            MIN(s.interval_seconds) AS shortest_interval
+            FROM app_users u JOIN searches s ON s.user_id=u.id AND s.email_notifications_enabled=1
+            WHERE u.is_active=1 AND trim(u.email)<>''
+            AND EXISTS(SELECT 1 FROM email_outbox o JOIN searches pending_search ON pending_search.id=o.search_id
+                WHERE pending_search.user_id=u.id AND pending_search.email_notifications_enabled=1 AND o.sent_at IS NULL)
+            GROUP BY u.id,u.email,u.min_interval_seconds,u.email_digest_last_attempt_at""").fetchall()
+        for user in users:
+            interval=max(int(user["min_interval_seconds"] or 300),int(user["shortest_interval"] or 300))
+            previous=str(user["email_digest_last_attempt_at"] or "")
+            if previous:
+                try:
+                    last=datetime.fromisoformat(previous)
+                    if last.tzinfo is None: last=last.replace(tzinfo=timezone.utc)
+                    if (current-last).total_seconds()<interval: continue
+                except ValueError: pass
+            rows=c.execute("""SELECT o.id AS outbox_id,i.source_id,i.title,i.price,i.currency,i.platform,i.url,
+                i.image,i.brand,i.size,i.condition,i.color,i.material,s.name AS search_name
+                FROM email_outbox o JOIN items i ON i.id=o.item_id JOIN searches s ON s.id=o.search_id
+                WHERE s.user_id=? AND s.email_notifications_enabled=1 AND o.sent_at IS NULL ORDER BY o.id""",(user["id"],)).fetchall()
+            if not rows: continue
+            c.execute("UPDATE app_users SET email_digest_last_attempt_at=? WHERE id=?",(stamp,user["id"]))
+            ready.append((dict(user),[dict(row) for row in rows]))
+    for user,rows in ready:
+        unique=[]
+        seen={}
+        for row in rows:
+            key=(row["platform"],row["source_id"])
+            if key not in seen:
+                item={**row,"search_names":[row["search_name"]]}
+                seen[key]=item; unique.append(item)
+            elif row["search_name"] not in seen[key]["search_names"]:
+                seen[key]["search_names"].append(row["search_name"])
+        lines=[f"{len(unique)} nya annonser från dina bevakningar.",""]
+        for index,row in enumerate(unique,1):
+            price="Pris saknas" if row["price"] is None else f"{row['price']:g} {row['currency']}"
+            lines.extend([f"{index}. {row['title']}",f"Bevakningar: {', '.join(row['search_names'])}",f"Pris: {price}",f"Marknadsplats: {row['platform']}"])
+            for label,key in (("Märke","brand"),("Storlek","size"),("Skick","condition"),("Färg","color"),("Material","material")):
+                if row.get(key): lines.append(f"{label}: {row[key]}")
+            if row.get("image"): lines.append(f"Bild: {row['image']}")
+            lines.extend([f"Annons: {row['url']}",""])
+        outbox_ids=[row["outbox_id"] for row in rows]
+        try:
+            send_email(user["email"],f"{len(unique)} nya annonser i dina bevakningar","\n".join(lines))
+        except Exception as exc:
+            with db() as c:
+                for outbox_id in outbox_ids:c.execute("UPDATE email_outbox SET attempts=attempts+1,last_error=? WHERE id=?",(str(exc)[:500],outbox_id))
+            print("email digest delivery:",exc)
+            continue
         with db() as c:
-            for row in rows:c.execute("UPDATE email_outbox SET attempts=attempts+1,last_error=? WHERE id=?",(str(exc)[:500],row["id"]))
-        print("email delivery:",exc)
-        return
-    with db() as c:
-        for row in rows:c.execute("UPDATE email_outbox SET attempts=attempts+1,last_error=NULL,sent_at=? WHERE id=?",(now(),row["id"]))
+            for outbox_id in outbox_ids:c.execute("UPDATE email_outbox SET attempts=attempts+1,last_error=NULL,sent_at=? WHERE id=?",(stamp,outbox_id))
 
 
 async def scheduler():
@@ -2077,6 +2129,7 @@ async def scheduler():
                 if due: groups.setdefault(fingerprint,[]).append(row)
             if groups:
                 await asyncio.gather(*(refresh_scheduled_group(group,stamp) for group in groups.values()))
+            await asyncio.to_thread(dispatch_due_email_digests)
         except Exception as e: print("scheduler:",e)
         await asyncio.sleep(max(5,int(os.getenv("POLL_INTERVAL_SECONDS","5"))))
 
@@ -2526,7 +2579,7 @@ def reset_user_code(user_id:int,user=Depends(require_admin)):
 @app.get("/api/admin/smtp")
 def get_smtp_settings(user=Depends(require_admin)):
     conf=email_config()
-    return {k:conf.get(k) for k in ("host","port","username","sender","security","password_configured")}
+    return {k:conf.get(k) for k in ("host","port","username","sender","security","password_configured","resend_api_key_configured")}
 
 
 @app.put("/api/admin/smtp")
@@ -2556,10 +2609,7 @@ def save_smtp_settings(payload:dict[str,Any],user=Depends(require_admin)):
 @app.post("/api/admin/smtp/test")
 def test_smtp(user=Depends(require_admin)):
     if not user["email"]: raise HTTPException(400,"Lägg till en mottagaradress på adminkontot först.")
-    conf=email_config()
-    if not conf.get("sender") or (conf.get("username") and not conf.get("password_configured")):
-        raise HTTPException(400,"Spara SMTP-inställningar och inloggning först.")
-    try: send_email(user["email"],"Testmejl från Market search","SMTP-anslutningen fungerar.")
+    try: send_email(user["email"],"Testmejl från Market search","Mejlanslutningen fungerar.")
     except Exception as exc: raise HTTPException(502,f"Testmejlet kunde inte skickas: {str(exc)[:200]}")
     return {"ok":True,"message":"Testmejlet skickades till adminkontots adress."}
 
@@ -2570,7 +2620,9 @@ def read_settings(user=Depends(require_user)):
         row = c.execute("SELECT value FROM settings WHERE key='general'").fetchone()
         configured={r[0].removeprefix("secret:") for r in c.execute("SELECT key FROM settings WHERE key LIKE 'secret:%%' AND key!='secret:SMTP_PASSWORD'").fetchall()} if user["is_admin"] else set()
     general = GENERAL_DEFAULTS | (json.loads(row[0]) if row else {})
-    return {"general":general,"email":{"recipient":user["email"],"smtp_configured":bool(email_config().get("sender"))},"user":user,"configured_keys":sorted(configured)}
+    conf=email_config()
+    mail_ready=bool(conf.get("sender") or (conf.get("resend_api_key_configured") and conf.get("resend_sender_configured")))
+    return {"general":general,"email":{"recipient":user["email"],"smtp_configured":mail_ready,"resend_configured":bool(conf.get("resend_api_key_configured"))},"user":user,"configured_keys":sorted(configured)}
 
 
 @app.put("/api/settings/email")
@@ -2584,9 +2636,8 @@ def save_email_settings(payload:dict[str,Any],user=Depends(require_user)):
 
 @app.post("/api/settings/email/test")
 def send_email_test(user=Depends(require_user)):
-    config=email_config()
-    if not user["email"] or not config.get("sender") or (config.get("username") and not config.get("password_configured")):
-        raise HTTPException(400,"Lägg till din mottagaradress och kontrollera att admin konfigurerat SMTP.")
+    if not user["email"]:
+        raise HTTPException(400,"Lägg till din mottagaradress först.")
     try:
         send_email(user["email"],"Testmejl från Market search","Det här testmejlet visar att Market search kan skicka till den här adressen.")
     except Exception as exc:
@@ -2611,7 +2662,7 @@ def save_general(payload: dict[str, Any],user=Depends(require_admin)):
 
 @app.put("/api/settings/keys")
 def save_api_keys(payload: dict[str, Any],user=Depends(require_admin)):
-    allowed = {"TRADERA_APP_ID", "TRADERA_APP_KEY", "SELLPY_ALGOLIA_APP_ID", "SELLPY_ALGOLIA_SEARCH_KEY", "GRAILED_ALGOLIA_APP_ID", "GRAILED_ALGOLIA_SEARCH_KEY", "VINTED_ACCESS_TOKEN_WEB", "VINTED_ANON_ID"} | {f"{prefix}_{suffix}" for prefix in PLATFORM_KEYS.values() for suffix in ("API_KEY","FEED_URL")}
+    allowed = {"TRADERA_APP_ID", "TRADERA_APP_KEY", "SELLPY_ALGOLIA_APP_ID", "SELLPY_ALGOLIA_SEARCH_KEY", "GRAILED_ALGOLIA_APP_ID", "GRAILED_ALGOLIA_SEARCH_KEY", "VINTED_ACCESS_TOKEN_WEB", "VINTED_ANON_ID", "RESEND_API_KEY", "RESEND_FROM_EMAIL"} | {f"{prefix}_{suffix}" for prefix in PLATFORM_KEYS.values() for suffix in ("API_KEY","FEED_URL")}
     cipher = fernet()
     with db() as c:
         for name in allowed:
@@ -2626,7 +2677,7 @@ def save_api_keys(payload: dict[str, Any],user=Depends(require_admin)):
 
 @app.delete("/api/settings/keys/{name}")
 def delete_api_key(name: str,user=Depends(require_admin)):
-    allowed = {"TRADERA_APP_ID", "TRADERA_APP_KEY", "SELLPY_ALGOLIA_APP_ID", "SELLPY_ALGOLIA_SEARCH_KEY", "GRAILED_ALGOLIA_APP_ID", "GRAILED_ALGOLIA_SEARCH_KEY", "VINTED_ACCESS_TOKEN_WEB", "VINTED_ANON_ID"} | {f"{prefix}_{suffix}" for prefix in PLATFORM_KEYS.values() for suffix in ("API_KEY","FEED_URL")}
+    allowed = {"TRADERA_APP_ID", "TRADERA_APP_KEY", "SELLPY_ALGOLIA_APP_ID", "SELLPY_ALGOLIA_SEARCH_KEY", "GRAILED_ALGOLIA_APP_ID", "GRAILED_ALGOLIA_SEARCH_KEY", "VINTED_ACCESS_TOKEN_WEB", "VINTED_ANON_ID", "RESEND_API_KEY", "RESEND_FROM_EMAIL"} | {f"{prefix}_{suffix}" for prefix in PLATFORM_KEYS.values() for suffix in ("API_KEY","FEED_URL")}
     if name not in allowed:
         raise HTTPException(404, "Nyckeln hittades inte")
     with db() as c:
