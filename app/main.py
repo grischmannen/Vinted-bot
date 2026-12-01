@@ -132,7 +132,7 @@ def reset_existing_app_data_if_requested():
     if not token: return
     tables=("api_request_metrics","api_failure_logs","api_limits","connector_status",
             "email_outbox","items","searches","user_sessions","settings","app_users",
-            "vinted_catalog_items","vinted_discovery_state")
+            "vinted_catalog_items","vinted_query_cache","vinted_discovery_state")
     with db() as c:
         c.execute("CREATE TABLE IF NOT EXISTS app_system_guard(reset_token TEXT PRIMARY KEY,completed_at TEXT NOT NULL)")
         done=c.execute("SELECT 1 FROM app_system_guard WHERE reset_token=?",(token,)).fetchone()
@@ -154,6 +154,7 @@ def init_db():
             "CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL)",
             "CREATE TABLE IF NOT EXISTS email_outbox(id BIGSERIAL PRIMARY KEY,search_id BIGINT NOT NULL REFERENCES searches(id) ON DELETE CASCADE,item_id BIGINT NOT NULL UNIQUE,created_at TEXT NOT NULL,attempts INTEGER NOT NULL DEFAULT 0,last_error TEXT,sent_at TEXT)",
             "CREATE TABLE IF NOT EXISTS vinted_catalog_items(source_id TEXT PRIMARY KEY,payload TEXT NOT NULL,first_seen TEXT NOT NULL,last_seen TEXT NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS vinted_query_cache(query_key TEXT PRIMARY KEY,payload TEXT NOT NULL,fetched_at DOUBLE PRECISION NOT NULL)",
             "CREATE TABLE IF NOT EXISTS vinted_discovery_state(key TEXT PRIMARY KEY,value TEXT NOT NULL)",
             "CREATE INDEX IF NOT EXISTS idx_searches_due ON searches(last_poll,interval_seconds)",
             "CREATE INDEX IF NOT EXISTS idx_items_search_seen ON items(search_id,first_seen DESC,id DESC)",
@@ -176,6 +177,7 @@ def init_db():
         CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS email_outbox(id INTEGER PRIMARY KEY,search_id INTEGER NOT NULL REFERENCES searches(id) ON DELETE CASCADE,item_id INTEGER NOT NULL UNIQUE,created_at TEXT NOT NULL,attempts INTEGER NOT NULL DEFAULT 0,last_error TEXT,sent_at TEXT);
         CREATE TABLE IF NOT EXISTS vinted_catalog_items(source_id TEXT PRIMARY KEY,payload TEXT NOT NULL,first_seen TEXT NOT NULL,last_seen TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS vinted_query_cache(query_key TEXT PRIMARY KEY,payload TEXT NOT NULL,fetched_at REAL NOT NULL);
         CREATE TABLE IF NOT EXISTS vinted_discovery_state(key TEXT PRIMARY KEY,value TEXT NOT NULL);
         CREATE INDEX IF NOT EXISTS idx_searches_due ON searches(last_poll,interval_seconds);
         CREATE INDEX IF NOT EXISTS idx_items_search_seen ON items(search_id,first_seen DESC,id DESC);
@@ -571,6 +573,68 @@ def vinted_discovery_page(page:int)->list[dict[str,Any]]:
         except Exception:
             pass
     return parse_page(data,catalog_labels,filter_labels)
+
+
+def vinted_query_page(query:str,page:int)->list[dict[str,Any]]:
+    """Fetch one shared Vinted search page and keep it cached for five minutes.
+
+    The query cache lets users with the same search term share Vinted requests;
+    brand and other filters are applied locally to those results.
+    """
+    from .vinted_discovery import parse_page
+    key=" ".join(str(query).casefold().split())
+    cache_key=f"{key}|{max(1,int(page))}"
+    with db() as c:
+        cached=c.execute("SELECT payload,fetched_at FROM vinted_query_cache WHERE query_key=?",(cache_key,)).fetchone()
+    if cached and time.time()-float(cached["fetched_at"])<VINTED_DISCOVERY_INTERVAL:
+        try:return json.loads(cached["payload"])
+        except (TypeError,ValueError):pass
+    data=vinted_api_get("/svc-catalogue/items",{
+        "search_text":str(query).strip(),"order":"relevance","per_page":96,
+        "currency":"SEK","page":max(1,int(page)),
+    })
+    catalog_labels={}
+    filter_labels={}
+    try:catalog_labels={entry["id"]:entry["label"] for entry in vinted_catalogs()}
+    except Exception:pass
+    for code in ("color","material"):
+        try:
+            options=flatten_vinted_options(vinted_facet_options(code,""))
+            filter_labels[code]={entry["id"]:entry["title"] for entry in options}
+        except Exception:pass
+    rows=parse_page(data,catalog_labels,filter_labels)
+    stamp=time.time()
+    with db() as c:
+        c.execute("INSERT INTO vinted_query_cache(query_key,payload,fetched_at) VALUES(?,?,?) ON CONFLICT(query_key) DO UPDATE SET payload=excluded.payload,fetched_at=excluded.fetched_at",(cache_key,json.dumps(rows,ensure_ascii=False),stamp))
+        c.execute("DELETE FROM vinted_query_cache WHERE fetched_at<?",(stamp-86400,))
+        for item in rows:
+            c.execute("INSERT INTO vinted_catalog_items(source_id,payload,first_seen,last_seen) VALUES(?,?,?,?) ON CONFLICT(source_id) DO UPDATE SET payload=excluded.payload,last_seen=excluded.last_seen",
+                      (item["source_id"],json.dumps(item,ensure_ascii=False),now(),now()))
+    return rows
+
+
+def vinted_query_results(filters:dict[str,Any])->list[dict[str,Any]]:
+    has_keywords=bool(filters.get("keywords"))
+    raw=filters.get("keywords") or filters.get("brands") or []
+    if isinstance(raw,str):raw=[part.strip() for part in raw.replace(";",",").split(",") if part.strip()]
+    queries=[]
+    for value in raw:
+        query=" ".join(str(value).split())
+        if query and query.casefold() not in {existing.casefold() for existing in queries}:
+            queries.append(query)
+        if len(queries)>=(3 if has_keywords else 4):break
+    results=[]
+    seen=set()
+    for query in queries:
+        for page in range(1,4 if has_keywords else 2):
+            rows=vinted_query_page(query,page)
+            if not rows:break
+            for item in rows:
+                if item["source_id"] not in seen:
+                    seen.add(item["source_id"])
+                    results.append(item)
+            if len(rows)<96:break
+    return results
 
 
 def poll_vinted_discovery(force:bool=False)->int:
@@ -1048,9 +1112,18 @@ async def instant_search(payload:dict[str,Any],user=Depends(require_user)):
         await asyncio.to_thread(poll_vinted_discovery,True)
     except Exception as exc:
         discovery_error=str(exc)[:240]
+    try:
+        query_items=await asyncio.to_thread(vinted_query_results,filters)
+    except Exception as exc:
+        query_items=[]
+        if not discovery_error:discovery_error=str(exc)[:240]
     async def fetch(platform):
         try:
             rows=await asyncio.to_thread(search_platform,platform,filters,sort)
+            if platform=="Vinted":
+                by_id={item["source_id"]:item for item in rows}
+                by_id.update({item["source_id"]:item for item in query_items})
+                rows=list(by_id.values())
             return (platform,[item for item in rows if item.get("status")!="sold" and matches(item,filters)],None)
         except Exception as exc: return (platform,[],str(exc)[:240])
     results=await asyncio.gather(*(fetch(p) for p in platforms))

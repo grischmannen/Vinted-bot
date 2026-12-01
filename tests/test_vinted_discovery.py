@@ -4,6 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
+from unittest.mock import patch
 from cryptography.fernet import Fernet
 
 from app import main
@@ -48,6 +49,39 @@ class VintedDiscoveryTests(unittest.TestCase):
         self.assertTrue(matches(item, {"keywords": ["nike air max", "adidas samba"]}))
         self.assertFalse(matches(item, {"keywords": ["nike adidas"]}))
         self.assertFalse(matches(item, {"keywords": ["nike air"], "exclude_keywords": ["used"]}))
+
+    def test_brand_variants_match_vinted_brand_and_title(self):
+        nudie_item = {"platform": "Vinted", "title": "Nudie jeans Lean Dean", "brand": "Nudie Jeans", "price": 50}
+        levis_item = {"platform": "Vinted", "title": "Levi's 501 vintage jeans", "brand": "Levi's", "price": 50}
+        brands = ["Nudie", "Nudie jeans", "Levis", "Levi's"]
+        self.assertTrue(matches(nudie_item, {"keywords": ["jeans"], "brands": brands}))
+        self.assertTrue(matches(levis_item, {"keywords": ["jeans"], "brands": brands}))
+
+    def test_query_page_is_shared_for_five_minutes(self):
+        old_path, old_postgres = main.DB_PATH, main.USE_POSTGRES
+        old_env = {key: os.environ.get(key) for key in ("BOOTSTRAP_ADMIN_CODE", "APP_ENCRYPTION_KEY")}
+        with tempfile.TemporaryDirectory() as temp_dir:
+            main.DB_PATH = str(Path(temp_dir) / "cache.db")
+            main.USE_POSTGRES = False
+            os.environ["BOOTSTRAP_ADMIN_CODE"] = "test-admin"
+            os.environ["APP_ENCRYPTION_KEY"] = Fernet.generate_key().decode()
+            try:
+                main.init_db()
+                response={"items":[{"id":1,"title":"Nudie jeans","brand_title":"Nudie Jeans","price":{"amount":"30","currency_code":"SEK"}}]}
+                with patch.object(main,"vinted_api_get",return_value=response) as api_get, \
+                     patch.object(main,"vinted_catalogs",return_value=[]), \
+                     patch.object(main,"vinted_facet_options",return_value=[]):
+                    first=main.vinted_query_page(" Jeans ",1)
+                    second=main.vinted_query_page("jeans",1)
+                self.assertEqual(len(first),1)
+                self.assertEqual(first,second)
+                self.assertEqual(api_get.call_count,1)
+                self.assertEqual(api_get.call_args.args[1]["search_text"],"Jeans")
+            finally:
+                main.DB_PATH, main.USE_POSTGRES = old_path, old_postgres
+                for key,value in old_env.items():
+                    if value is None:os.environ.pop(key,None)
+                    else:os.environ[key]=value
 
     def test_text_fallback_for_vinted_filters_missing_from_broad_feed(self):
         item = {"platform": "Vinted", "title": "Black vintage leather jeans", "description": "", "brand": "", "price": 50}
