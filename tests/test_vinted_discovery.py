@@ -1,6 +1,12 @@
+import os
+import sqlite3
+import tempfile
 import unittest
+from pathlib import Path
 from urllib.parse import parse_qs, urlparse
+from cryptography.fernet import Fernet
 
+from app import main
 from app.main import matches
 from app.vinted_discovery import build_discovery_url, parse_page
 
@@ -48,6 +54,44 @@ class VintedDiscoveryTests(unittest.TestCase):
         for field, selected in (("categories", "Jeans"), ("colors", "Svart"), ("materials", "Skinn"), ("special_categories", "Vintage")):
             with self.subTest(field=field):
                 self.assertTrue(matches(item, {field: [selected]}))
+
+    def test_requested_reset_runs_once_and_preserves_a_fresh_database(self):
+        old_path, old_postgres = main.DB_PATH, main.USE_POSTGRES
+        old_env = {key: os.environ.get(key) for key in ("RESET_APP_DATA_TOKEN", "BOOTSTRAP_ADMIN_CODE", "APP_ENCRYPTION_KEY")}
+        with tempfile.TemporaryDirectory() as temp_dir:
+            db_path = Path(temp_dir) / "legacy.db"
+            connection = sqlite3.connect(db_path)
+            try:
+                connection.executescript("""
+                    CREATE TABLE app_users(id INTEGER PRIMARY KEY, code_hash TEXT);
+                    INSERT INTO app_users VALUES(1, 'old-user');
+                    CREATE TABLE searches(id INTEGER PRIMARY KEY);
+                    INSERT INTO searches VALUES(1);
+                    CREATE TABLE api_request_metrics(id INTEGER PRIMARY KEY);
+                """)
+            finally:
+                connection.close()
+            main.DB_PATH = str(db_path)
+            main.USE_POSTGRES = False
+            os.environ["RESET_APP_DATA_TOKEN"] = "test-reset-token"
+            os.environ["BOOTSTRAP_ADMIN_CODE"] = "fresh-admin-code"
+            os.environ["APP_ENCRYPTION_KEY"] = Fernet.generate_key().decode()
+            try:
+                main.init_db()
+                with main.db() as connection:
+                    self.assertEqual(connection.execute("SELECT COUNT(*) FROM app_users").fetchone()[0], 1)
+                    self.assertEqual(connection.execute("SELECT COUNT(*) FROM searches").fetchone()[0], 0)
+                    connection.execute("INSERT INTO vinted_catalog_items(source_id,payload,first_seen,last_seen) VALUES('keep','{}','now','now')")
+                main.init_db()
+                with main.db() as connection:
+                    self.assertEqual(connection.execute("SELECT COUNT(*) FROM vinted_catalog_items WHERE source_id='keep'").fetchone()[0], 1)
+                    old_tables=connection.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='api_request_metrics'").fetchall()
+                    self.assertEqual(old_tables, [])
+            finally:
+                main.DB_PATH, main.USE_POSTGRES = old_path, old_postgres
+                for key, value in old_env.items():
+                    if value is None: os.environ.pop(key, None)
+                    else: os.environ[key] = value
 
 
 if __name__ == "__main__":

@@ -126,7 +126,25 @@ def db():
         conn.close()
 
 
+def reset_existing_app_data_if_requested():
+    """Apply one token-scoped destructive reset, then remember it in the DB."""
+    token=os.getenv("RESET_APP_DATA_TOKEN", "").strip()
+    if not token: return
+    tables=("api_request_metrics","api_failure_logs","api_limits","connector_status",
+            "email_outbox","items","searches","user_sessions","settings","app_users",
+            "vinted_catalog_items","vinted_discovery_state")
+    with db() as c:
+        c.execute("CREATE TABLE IF NOT EXISTS app_system_guard(reset_token TEXT PRIMARY KEY,completed_at TEXT NOT NULL)")
+        done=c.execute("SELECT 1 FROM app_system_guard WHERE reset_token=?",(token,)).fetchone()
+        if done: return
+        for table in tables:
+            cascade=" CASCADE" if USE_POSTGRES else ""
+            c.execute(f"DROP TABLE IF EXISTS {table}{cascade}")
+        c.execute("INSERT INTO app_system_guard(reset_token,completed_at) VALUES(?,?) ON CONFLICT(reset_token) DO NOTHING",(token,now()))
+
+
 def init_db():
+    reset_existing_app_data_if_requested()
     if USE_POSTGRES:
         statements=[
             "CREATE TABLE IF NOT EXISTS app_users(id BIGSERIAL PRIMARY KEY,code_hash TEXT UNIQUE NOT NULL,display_name TEXT NOT NULL,email TEXT NOT NULL DEFAULT '',is_admin INTEGER NOT NULL DEFAULT 0,api_access INTEGER NOT NULL DEFAULT 1,email_digest_last_attempt_at TEXT NOT NULL DEFAULT '',is_active INTEGER NOT NULL DEFAULT 1,min_interval_seconds INTEGER NOT NULL DEFAULT 300,max_searches INTEGER NOT NULL DEFAULT 3,created_at TEXT NOT NULL,last_active_at TEXT NOT NULL DEFAULT '')",
