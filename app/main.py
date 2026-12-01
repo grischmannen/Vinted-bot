@@ -1271,6 +1271,10 @@ async def edit_search(sid:int,payload:dict[str,Any],user=Depends(require_user)):
             c.execute("DELETE FROM email_outbox WHERE search_id=?",(sid,))
             c.execute("DELETE FROM items WHERE search_id=?",(sid,))
         c.execute("UPDATE searches SET name=?,filters=?,platforms=?,markets=?,sort=?,interval_seconds=?,email_notifications_enabled=?,last_poll=0 WHERE id=?",(name,filters,platforms,json.dumps(markets),sort,interval,int(bool(payload.get("email_notifications_enabled",True))),sid))
+    if filters_changed:
+        # Repopulate immediately from the shared catalogue after changing
+        # filters; otherwise existing matches disappear until future listings arrive.
+        await asyncio.to_thread(seed_search_from_vinted_cache,sid)
     return {"id":sid,"updated":True,"queued":True,"results_reset":filters_changed}
 
 @app.get("/api/searches/{sid}/items")
