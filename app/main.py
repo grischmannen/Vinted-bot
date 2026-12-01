@@ -601,7 +601,7 @@ def vinted_discovery_page(page:int)->list[dict[str,Any]]:
     return parse_page(data,catalog_labels,filter_labels)
 
 
-def vinted_query_page(query:str,page:int)->list[dict[str,Any]]:
+def vinted_query_page(query:str,page:int,brand_ids:list[str]|None=None,catalog_ids:list[str]|None=None,applied_filters:list[str]|None=None)->list[dict[str,Any]]:
     """Fetch one shared Vinted search page and keep it cached for five minutes.
 
     The query cache lets users with the same search term share Vinted requests;
@@ -609,16 +609,20 @@ def vinted_query_page(query:str,page:int)->list[dict[str,Any]]:
     """
     from .vinted_discovery import parse_page
     key=" ".join(str(query).casefold().split())
-    cache_key=f"{key}|{max(1,int(page))}"
+    brand_ids=sorted(set(brand_ids or []));catalog_ids=sorted(set(catalog_ids or []));applied_filters=applied_filters or []
+    cache_key=f"{key}|{max(1,int(page))}|b:{','.join(brand_ids)}|c:{','.join(catalog_ids)}|f:{','.join(sorted(set(applied_filters)))}"
     with db() as c:
         cached=c.execute("SELECT payload,fetched_at FROM vinted_query_cache WHERE query_key=?",(cache_key,)).fetchone()
     if cached and time.time()-float(cached["fetched_at"])<VINTED_DISCOVERY_INTERVAL:
         try:return json.loads(cached["payload"])
         except (TypeError,ValueError):pass
-    data=vinted_api_get("/svc-catalogue/items",{
+    params={
         "search_text":str(query).strip(),"order":"relevance","per_page":96,
         "currency":"SEK","page":max(1,int(page)),
-    })
+    }
+    if brand_ids:params["attribute_ids[brand]"]=",".join(brand_ids)
+    if catalog_ids:params["attribute_ids[catalog]"]=",".join(catalog_ids)
+    data=vinted_api_get("/svc-catalogue/items",params)
     catalog_labels={}
     filter_labels={}
     try:catalog_labels={entry["id"]:entry["label"] for entry in vinted_catalogs()}
@@ -629,6 +633,8 @@ def vinted_query_page(query:str,page:int)->list[dict[str,Any]]:
             filter_labels[code]={entry["id"]:entry["title"] for entry in options}
         except Exception:pass
     rows=parse_page(data,catalog_labels,filter_labels)
+    for item in rows:
+        item["_filters_applied"]=applied_filters
     stamp=time.time()
     with db() as c:
         c.execute("INSERT INTO vinted_query_cache(query_key,payload,fetched_at) VALUES(?,?,?) ON CONFLICT(query_key) DO UPDATE SET payload=excluded.payload,fetched_at=excluded.fetched_at",(cache_key,json.dumps(rows,ensure_ascii=False),stamp))
@@ -651,9 +657,47 @@ def vinted_query_results(filters:dict[str,Any])->list[dict[str,Any]]:
         if len(queries)>=(3 if has_keywords else 4):break
     results=[]
     seen=set()
+    def norm(value):return "".join(ch for ch in unicodedata.normalize("NFKD",str(value)).casefold() if ch.isalnum())
+    brand_ids=[]
+    for brand in filters.get("brands",[]) or []:
+        try:
+            options=vinted_facet_options("brand",str(brand),{"page":1,"per_page":96,"order":"relevance"},True)
+            found=next((str(option["id"]) for option in options if norm(option.get("title"))==norm(brand)),None)
+            if found:brand_ids.append(found)
+        except Exception:continue
+    catalog_ids=[]
+    categories=[str(value) for value in (filters.get("categories") or [])]
+    inferred_jeans=False
+    requested_gender=any(normalize_category(value) in {"herr","men","male"} for value in (filters.get("genders") or []))
+    if requested_gender and not categories:
+        inferred_jeans=any(normalize_category(term) in {"jeans","denim"} for query in queries for term in query.split())
+        if inferred_jeans:
+            # Use Vinted's parent category. Sending every matching leaf can
+            # create an oversized attribute_ids parameter and returns no rows.
+            categories=["jeans"]
+    if requested_gender and inferred_jeans:
+        try:
+            catalog_ids=[entry["id"] for entry in vinted_catalogs()
+                if normalize_category(entry.get("label", "")) in {"herrkladerjeans","menclothingjeans"}]
+            if not catalog_ids:
+                catalog_ids=[entry["id"] for entry in vinted_catalogs()
+                    if not entry.get("leaf") and entry.get("label","").casefold().startswith(("herr >","men >"))
+                    and normalize_category(entry.get("title")) in {"jeans","denim"}]
+        except Exception:catalog_ids=[]
+    elif requested_gender and categories:
+        try:
+            catalog_ids=[entry["id"] for entry in vinted_catalogs()
+                if entry.get("leaf") and entry.get("label","").casefold().startswith(("herr >","men >"))
+                and any(category_matches(category,entry.get("label", "")) for category in categories)]
+        except Exception:catalog_ids=[]
+    applied_filters=[]
+    if brand_ids:applied_filters.append("brands")
+    if catalog_ids:
+        if requested_gender:applied_filters.append("genders")
+        if filters.get("categories"):applied_filters.append("categories")
     for query in queries:
         for page in range(1,4 if has_keywords else 2):
-            rows=vinted_query_page(query,page)
+            rows=vinted_query_page(query,page,brand_ids,catalog_ids,applied_filters)
             if not rows:break
             for item in rows:
                 if item["source_id"] not in seen:
