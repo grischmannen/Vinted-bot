@@ -810,6 +810,28 @@ def seed_search_from_vinted_cache(search_id:int):
     record_items(search_id,matches_found,queue_email=False,expected_filters=filters,expected_platforms=["Vinted"])
 
 
+def share_vinted_query_results(items:list[dict[str,Any]]):
+    """Share direct-search hits with the catalogue and all saved watches."""
+    if not items:return
+    stamp=now()
+    shared=[]
+    with db() as c:
+        searches=[dict(row) for row in c.execute("SELECT s.* FROM searches s JOIN app_users u ON u.id=s.user_id WHERE u.is_active=1").fetchall()]
+        for item in items:
+            clean={key:value for key,value in item.items() if key!="_filters_applied"}
+            source_id=str(clean.get("source_id") or "")
+            if not source_id:continue
+            shared.append(clean)
+            c.execute("INSERT INTO vinted_catalog_items(source_id,payload,first_seen,last_seen) VALUES(?,?,?,?) ON CONFLICT(source_id) DO UPDATE SET payload=excluded.payload,last_seen=excluded.last_seen",
+                (source_id,json.dumps(clean,ensure_ascii=False),stamp,stamp))
+    for search in searches:
+        try:filters=json.loads(search["filters"] or "{}")
+        except (TypeError,ValueError):continue
+        matches_found=[item for item in shared if matches(item,filters)]
+        if matches_found:
+            record_items(search["id"],matches_found,queue_email=False,expected_filters=filters,expected_platforms=["Vinted"])
+
+
 def matches(item: dict[str,Any], f:dict[str,Any]) -> bool:
     def norm(v): return str(v or "").casefold()
     def brand_norm(v):
@@ -1200,6 +1222,7 @@ async def instant_search(payload:dict[str,Any],user=Depends(require_user)):
         discovery_error=str(exc)[:240]
     try:
         query_items=await asyncio.to_thread(vinted_query_results,filters)
+        await asyncio.to_thread(share_vinted_query_results,query_items)
     except Exception as exc:
         query_items=[]
         if not discovery_error:discovery_error=str(exc)[:240]

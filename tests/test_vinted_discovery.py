@@ -1,3 +1,4 @@
+import json
 import os
 import sqlite3
 import tempfile
@@ -95,6 +96,36 @@ class VintedDiscoveryTests(unittest.TestCase):
                 for key,value in old_env.items():
                     if value is None:os.environ.pop(key,None)
                     else:os.environ[key]=value
+
+    def test_instant_search_results_are_shared_with_saved_watches(self):
+        old_path, old_postgres = main.DB_PATH, main.USE_POSTGRES
+        old_env = {key: os.environ.get(key) for key in ("BOOTSTRAP_ADMIN_CODE", "APP_ENCRYPTION_KEY")}
+        with tempfile.TemporaryDirectory() as temp_dir:
+            main.DB_PATH = str(Path(temp_dir) / "shared.db")
+            main.USE_POSTGRES = False
+            os.environ["BOOTSTRAP_ADMIN_CODE"] = "test-admin"
+            os.environ["APP_ENCRYPTION_KEY"] = Fernet.generate_key().decode()
+            try:
+                main.init_db()
+                filters = {"keywords": ["jeans"], "brands": ["Nudie"]}
+                item = {"platform": "Vinted", "source_id": "123", "title": "Nudie Jeans Lean Dean",
+                        "brand": "Nudie Jeans", "price": 40, "currency": "SEK",
+                        "url": "https://www.vinted.se/items/123", "_filters_applied": ["brands"]}
+                with main.db() as connection:
+                    user = connection.execute("SELECT id FROM app_users LIMIT 1").fetchone()
+                    connection.execute("INSERT INTO searches(user_id,name,filters,platforms,markets,sort,interval_seconds,email_notifications_enabled,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+                        (user["id"], "Jeans", json.dumps(filters), '["Vinted"]', '["Vinted Sverige"]', "newest", 300, 0, main.now()))
+                main.share_vinted_query_results([item])
+                with main.db() as connection:
+                    saved = connection.execute("SELECT COUNT(*) FROM items WHERE source_id='123'").fetchone()[0]
+                    cached = connection.execute("SELECT payload FROM vinted_catalog_items WHERE source_id='123'").fetchone()
+                self.assertEqual(saved, 1)
+                self.assertNotIn("_filters_applied", json.loads(cached[0]))
+            finally:
+                main.DB_PATH, main.USE_POSTGRES = old_path, old_postgres
+                for key, value in old_env.items():
+                    if value is None: os.environ.pop(key, None)
+                    else: os.environ[key] = value
 
     def test_text_fallback_for_vinted_filters_missing_from_broad_feed(self):
         item = {"platform": "Vinted", "title": "Black vintage leather jeans", "description": "", "brand": "", "price": 50}
