@@ -721,10 +721,20 @@ def vinted_headers_and_cookies(client,use_manual:bool=True) -> tuple[dict[str,st
         response=None
         try:
             page_headers={"Accept":"text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8","Referer":"https://www.vinted.se/"}
-            response=client.get("https://www.vinted.se/catalog",headers=page_headers)
+            # The homepage HEAD response reliably issues anonymous web cookies.
+            # /catalog can be challenged separately even when the homepage is reachable.
+            response=client.head("https://www.vinted.se/",headers=page_headers)
             bootstrap_status=response.status_code
+            if response.is_success:
+                cookie_values={cookie.name:cookie.value for cookie in cookies.jar}
+                token=cookie_values.get("access_token_web") or manual_token
+                anon=cookie_values.get("anon_id") or manual_anon
+                missing=[name for name,value in (("access_token_web",token),("anon_id",anon)) if not value]
+            if missing:
+                response=client.get("https://www.vinted.se/catalog",headers=page_headers)
+                bootstrap_status=response.status_code
+                response.raise_for_status()
             setattr(client,"_marketsearch_catalog_bootstrap_status",bootstrap_status)
-            response.raise_for_status()
             cookie_values={cookie.name:cookie.value for cookie in cookies.jar}
             token=cookie_values.get("access_token_web") or manual_token
             anon=cookie_values.get("anon_id") or manual_anon
@@ -740,7 +750,7 @@ def vinted_headers_and_cookies(client,use_manual:bool=True) -> tuple[dict[str,st
         "manual_credentials_configured":bool(vinted_manual_credentials_configured()),
         "catalog_bootstrap_status":bootstrap_status,
     })
-    headers={"Accept":"application/json, text/plain, */*","Authorization":f"Bearer {token}","x-anon-id":anon,"Locale":"sv-SE","Origin":"https://www.vinted.se","Referer":"https://www.vinted.se/catalog","X-Requested-With":"XMLHttpRequest"}
+    headers={"Accept":"application/json, text/plain, */*","Authorization":f"Bearer {token}","x-anon-id":anon,"Locale":"sv-SE","Origin":"https://www.vinted.se","Referer":"https://www.vinted.se/catalog","X-Requested-With":"XMLHttpRequest","Platform":"web"}
     # Keep the jar intact so domain-scoped cookies are sent only to their host;
     # flattening it can both raise CookieConflict and leak Vinted web cookies to api.
     return headers,{}
