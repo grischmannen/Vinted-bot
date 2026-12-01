@@ -42,6 +42,9 @@ VINTED_DISCOVERY_INTERVAL = 300
 VINTED_DISCOVERY_LOCK = threading.Lock()
 VINTED_DISCOVERY_BACKOFF_UNTIL = 0.0
 VINTED_DISCOVERY_PAGE_LIMIT = 12
+VINTED_REQUEST_LOCK = threading.Lock()
+VINTED_LAST_REQUEST_AT = 0.0
+VINTED_MIN_REQUEST_GAP = 1.5
 CATEGORY_GROUPS = [
     ("Tröjor & hoodies", ("tröja", "tröjor", "tjocktröja", "tjocktröjor", "hoodie", "hoodies", "sweatshirt", "sweatshirts", "sweater", "jumper", "kofta", "koftor", "stickat", "cardigan", "knitwear", "sweaters", "knits", "crewnecks", "pullovers")),
     ("Jeans & byxor", ("jeans", "denim", "byxa", "byxor", "trousers", "pants", "chinos", "leggings", "bottoms", "joggers")),
@@ -155,6 +158,7 @@ def init_db():
             "CREATE TABLE IF NOT EXISTS email_outbox(id BIGSERIAL PRIMARY KEY,search_id BIGINT NOT NULL REFERENCES searches(id) ON DELETE CASCADE,item_id BIGINT NOT NULL UNIQUE,created_at TEXT NOT NULL,attempts INTEGER NOT NULL DEFAULT 0,last_error TEXT,sent_at TEXT)",
             "CREATE TABLE IF NOT EXISTS vinted_catalog_items(source_id TEXT PRIMARY KEY,payload TEXT NOT NULL,first_seen TEXT NOT NULL,last_seen TEXT NOT NULL)",
             "CREATE TABLE IF NOT EXISTS vinted_query_cache(query_key TEXT PRIMARY KEY,payload TEXT NOT NULL,fetched_at DOUBLE PRECISION NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS vinted_fetch_errors(id BIGSERIAL PRIMARY KEY,occurred_at TEXT NOT NULL,endpoint TEXT NOT NULL,query_text TEXT NOT NULL DEFAULT '',status_code INTEGER,error TEXT NOT NULL,retry_after INTEGER)",
             "CREATE TABLE IF NOT EXISTS vinted_discovery_state(key TEXT PRIMARY KEY,value TEXT NOT NULL)",
             "CREATE INDEX IF NOT EXISTS idx_searches_due ON searches(last_poll,interval_seconds)",
             "CREATE INDEX IF NOT EXISTS idx_items_search_seen ON items(search_id,first_seen DESC,id DESC)",
@@ -178,6 +182,7 @@ def init_db():
         CREATE TABLE IF NOT EXISTS email_outbox(id INTEGER PRIMARY KEY,search_id INTEGER NOT NULL REFERENCES searches(id) ON DELETE CASCADE,item_id INTEGER NOT NULL UNIQUE,created_at TEXT NOT NULL,attempts INTEGER NOT NULL DEFAULT 0,last_error TEXT,sent_at TEXT);
         CREATE TABLE IF NOT EXISTS vinted_catalog_items(source_id TEXT PRIMARY KEY,payload TEXT NOT NULL,first_seen TEXT NOT NULL,last_seen TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS vinted_query_cache(query_key TEXT PRIMARY KEY,payload TEXT NOT NULL,fetched_at REAL NOT NULL);
+        CREATE TABLE IF NOT EXISTS vinted_fetch_errors(id INTEGER PRIMARY KEY,occurred_at TEXT NOT NULL,endpoint TEXT NOT NULL,query_text TEXT NOT NULL DEFAULT '',status_code INTEGER,error TEXT NOT NULL,retry_after INTEGER);
         CREATE TABLE IF NOT EXISTS vinted_discovery_state(key TEXT PRIMARY KEY,value TEXT NOT NULL);
         CREATE INDEX IF NOT EXISTS idx_searches_due ON searches(last_poll,interval_seconds);
         CREATE INDEX IF NOT EXISTS idx_items_search_seen ON items(search_id,first_seen DESC,id DESC);
@@ -403,9 +408,16 @@ def vinted_headers_and_cookies(client) -> tuple[dict[str,str],dict[str,str]]:
 
 
 def vinted_api_get(path: str, params: dict[str,Any]) -> dict[str,Any]:
+    global VINTED_LAST_REQUEST_AT
+    # One shared request gate per server process. Cache hits do not pass through it.
+    with VINTED_REQUEST_LOCK:
+        wait=VINTED_MIN_REQUEST_GAP-(time.monotonic()-VINTED_LAST_REQUEST_AT)
+        if wait>0: time.sleep(wait)
+        VINTED_LAST_REQUEST_AT=time.monotonic()
     client=vinted_session()
     headers,cookies=vinted_headers_and_cookies(client)
     request_url=f"https://api.vinted.se{path}"
+    query_text=str(params.get("search_text") or "")[:160]
     try:
         response=client.get(request_url,headers=headers,cookies=cookies,params=params)
         if response.status_code==401:
@@ -417,15 +429,29 @@ def vinted_api_get(path: str, params: dict[str,Any]) -> dict[str,Any]:
             error=RuntimeError(f"Vinted tillfälligt nekade katalogåtkomst (HTTP {response.status_code}). Insamlingen väntar innan nästa försök.")
             try: error.retry_after=max(300,min(3600,int(response.headers.get("retry-after","300"))))
             except (TypeError,ValueError): error.retry_after=300
+            log_vinted_fetch_error(path,query_text,response.status_code,str(error),error.retry_after)
             raise error
         response.raise_for_status()
         data=response.json()
         if not isinstance(data,dict): raise RuntimeError("Vinted katalogsvar hade ett oväntat format.")
         return data
-    except RuntimeError:
+    except RuntimeError as exc:
+        if "retry_after" not in exc.__dict__:
+            log_vinted_fetch_error(path,query_text,None,str(exc),None)
         raise
     except (httpx.HTTPError,ValueError) as exc:
+        log_vinted_fetch_error(path,query_text,None,type(exc).__name__,None)
         raise RuntimeError(f"Vinted kataloghämtning misslyckades: {type(exc).__name__}.") from exc
+
+
+def log_vinted_fetch_error(endpoint:str,query:str,status_code:int|None,error:str,retry_after:int|None):
+    try:
+        with db() as c:
+            c.execute("INSERT INTO vinted_fetch_errors(occurred_at,endpoint,query_text,status_code,error,retry_after) VALUES(?,?,?,?,?,?)",
+                      (now(),endpoint[:180],query[:160],status_code,str(error)[:500],retry_after))
+            c.execute("DELETE FROM vinted_fetch_errors WHERE id NOT IN (SELECT id FROM vinted_fetch_errors ORDER BY id DESC LIMIT 500)")
+    except Exception as exc:
+        print("vinted error log:",type(exc).__name__)
 
 
 def vinted_catalogs() -> list[dict[str,Any]]:
@@ -1263,6 +1289,14 @@ def admin_users(user=Depends(require_admin)):
         rows=c.execute("""SELECT u.id,u.display_name,u.email,u.is_admin,u.is_active,u.api_access,u.min_interval_seconds,u.max_searches,u.created_at,
             (SELECT COUNT(*) FROM searches s WHERE s.user_id=u.id) AS search_count
             FROM app_users u ORDER BY u.is_admin DESC,u.id""").fetchall()
+    return [dict(row) for row in rows]
+
+
+@app.get("/api/admin/vinted-errors")
+def admin_vinted_errors(limit:int=100,user=Depends(require_admin)):
+    limit=max(1,min(500,limit))
+    with db() as c:
+        rows=c.execute("SELECT id,occurred_at,endpoint,query_text,status_code,error,retry_after FROM vinted_fetch_errors ORDER BY id DESC LIMIT ?",(limit,)).fetchall()
     return [dict(row) for row in rows]
 
 
