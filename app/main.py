@@ -516,7 +516,11 @@ def vinted_filter_payload(query:str="",selected_categories:list[str]|None=None) 
     def norm(value): return "".join(ch for ch in unicodedata.normalize("NFKD",str(value)).casefold() if ch.isalnum())
     category_ids=[]
     for category in selected_categories:
-        exact=[o for o in catalog_options if category_matches(category,o["label"]) and o.get("leaf")]
+        scoped=" > " in category
+        exact=[o for o in catalog_options if o.get("leaf") and (
+            normalize_category(o["label"])==normalize_category(category)
+            or (scoped and o["label"].casefold().startswith(category.casefold()+" > "))
+            or (not scoped and category_matches(category,o["label"]))) ]
         category_ids.extend(o["id"] for o in exact)
     context={"page":1,"per_page":96,"order":"relevance"}
     if query: context["search_text"]=query
@@ -684,17 +688,20 @@ def vinted_query_results(filters:dict[str,Any])->list[dict[str,Any]]:
                     if not entry.get("leaf") and entry.get("label","").casefold().startswith(("herr >","men >"))
                     and normalize_category(entry.get("title")) in {"jeans","denim"}]
         except Exception:catalog_ids=[]
-    elif requested_gender and categories:
+    elif categories:
         try:
-            catalog_ids=[entry["id"] for entry in vinted_catalogs()
-                if entry.get("leaf") and entry.get("label","").casefold().startswith(("herr >","men >"))
-                and any(category_matches(category,entry.get("label", "")) for category in categories)]
+            catalog_ids=[entry["id"] for entry in vinted_catalogs() if entry.get("leaf")
+                and any((normalize_category(entry.get("label", ""))==normalize_category(category)
+                    or (" > " in category and entry.get("label","").casefold().startswith(category.casefold()+" > "))
+                    or (" > " not in category and category_matches(category,entry.get("label", ""))
+                        and (not requested_gender or entry.get("label","").casefold().startswith(("herr >","men >"))))
+                    ) for category in categories)]
         except Exception:catalog_ids=[]
     applied_filters=[]
     if brand_ids:applied_filters.append("brands")
     if catalog_ids:
         if requested_gender:applied_filters.append("genders")
-        if filters.get("categories"):applied_filters.append("categories")
+        if categories and not inferred_jeans:applied_filters.append("categories")
     for query in queries:
         for page in range(1,4 if has_keywords else 2):
             rows=vinted_query_page(query,page,brand_ids,catalog_ids,applied_filters)

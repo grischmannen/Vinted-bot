@@ -75,3 +75,4 @@ dialog#tutorial-dialog::backdrop { background: #000a; }
 .local-filter{display:flex;flex-direction:column;gap:6px;max-width:480px;margin:0 0 8px}.local-filter input{width:100%}#local-filter-status{min-height:1.4em;color:#aaa;margin:4px 0 12px}
 
 .mode-tabs{display:flex;gap:8px;margin:0 0 24px;border-bottom:1px solid var(--line)}.mode-tab{border:0;border-bottom:2px solid transparent;background:transparent;border-radius:0;padding:10px 18px}.mode-tab.active{border-color:var(--accent);color:var(--accent)}
+ .category-picker{grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto}.category-picker select{min-width:0;width:100%}@media(max-width:680px){.category-picker{grid-template-columns:1fr auto}.category-picker .category-audience,.category-picker .category-option-select{grid-column:1/-1}}
