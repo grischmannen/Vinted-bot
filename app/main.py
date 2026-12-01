@@ -839,7 +839,16 @@ def matches(item: dict[str,Any], f:dict[str,Any]) -> bool:
             matched=any(item_condition in equivalents.get(normalize_category(v),{normalize_category(v)}) for v in vals)
         elif k=="categories":
             item_categories=values(item.get("category"))
-            matched=any(category_matches(selected,native) for selected in vals for native in item_categories)
+            def matches_official_path(selected,native):
+                if " > " not in str(selected):return category_matches(selected,native)
+                selected_path=str(selected).strip().casefold()
+                native_path=str(native or "").strip().casefold()
+                if " > " in native_path:
+                    return native_path==selected_path or native_path.startswith(selected_path+" > ")
+                selected_leaf=normalize_category(selected_path.split(">")[-1])
+                native_leaf=normalize_category(native_path.split(">")[-1])
+                return native_leaf==selected_leaf or (selected_leaf and native_leaf.endswith(selected_leaf))
+            matched=any(matches_official_path(selected,native) for selected in vals for native in item_categories)
         elif k=="genders":
             def gender_family(value):
                 normalized=normalize_category(value)
@@ -870,7 +879,7 @@ def matches(item: dict[str,Any], f:dict[str,Any]) -> bool:
             # silently making these selected filters match nothing.
             visible_text=" ".join(str(item.get(field) or "") for field in ("title","description","brand"))
             if k=="categories":
-                matched=any(category_matches(selected,visible_text) for selected in vals)
+                matched=any(category_matches(selected,visible_text) for selected in vals if " > " not in str(selected))
             elif k=="genders":
                 def gender_family(value):
                     normalized=normalize_category(value)

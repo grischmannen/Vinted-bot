@@ -66,7 +66,9 @@ def normalize_item(
     raw_category = row.get("catalog") or row.get("catalog_title") or ""
     category_id = str(row.get("catalog_id") or (raw_category.get("id") if isinstance(raw_category, dict) else ""))
     category = raw_category.get("title", "") if isinstance(raw_category, dict) else raw_category
-    if not category:
+    # Prefer the official tree path so the chosen audience and parent
+    # category remain distinguishable (for example men's jeans vs trousers).
+    if category_id and catalog_labels.get(category_id):
         category = catalog_labels.get(category_id, "")
     country = user.get("country_title") or user.get("country") or user.get("location") or ""
     color = row.get("color_title") or row.get("color1_title") or row.get("color") or row.get("color1") or ""

@@ -44,6 +44,19 @@ class VintedDiscoveryTests(unittest.TestCase):
         self.assertEqual(item["material"], "Leather")
         self.assertEqual(item["category"], "Shoes")
 
+    def test_category_filters_keep_official_audience_and_path(self):
+        selected = "Herr > Kläder > Jeans"
+        self.assertTrue(matches({"title": "Nudie jeans", "category": selected}, {"categories": [selected]}))
+        self.assertFalse(matches({"title": "Byxor", "category": "Herr > Kläder > Byxor"}, {"categories": [selected]}))
+        self.assertFalse(matches({"title": "Damjeans", "category": "Dam > Kläder > Jeans"}, {"categories": [selected]}))
+
+    def test_official_catalog_path_overrides_short_catalog_title(self):
+        rows = parse_page({"items": [{
+            "id": 456, "title": "Jeans", "catalog_id": 2050,
+            "catalog": {"id": 2050, "title": "Jeans"},
+        }]}, {"2050": "Herr > Kläder > Jeans"})
+        self.assertEqual(rows[0]["category"], "Herr > Kläder > Jeans")
+
     def test_vintrack_keyword_and_exclusion_matching(self):
         item = {"platform": "Vinted", "title": "Nike Air Max 90", "brand": "Nike", "description": "Used", "price": 50}
         self.assertTrue(matches(item, {"keywords": ["nike air max", "adidas samba"]}))
