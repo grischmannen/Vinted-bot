@@ -1020,10 +1020,16 @@ def plick_search(filters:dict[str,Any],sort:str="newest") -> list[dict[str,Any]]
                 pname="category_id[]" if key=="categories" else "size_ids[]"
                 params.extend((pname,value) for value in mapped)
                 if mapped_count==len(values) and key=="categories": applied.append(key)
-        genders=[str(x).strip() for x in filters.get("genders",[])]
-        gender_ids={"dam":"F","kvinna":"F","herr":"M","man":"M","unisex":"U"}
-        options_by_gender={norm(opt["title"]):opt["id"] for opt in options["genders"]}
-        mapped_gender=list(dict.fromkeys(options_by_gender[norm(value)] for value in genders if norm(value) in options_by_gender and norm(value) in gender_ids))
+        genders=[str(x).strip() for x in filters.get("genders",[]) if str(x).strip()]
+        # The app's shared filters use Swedish gender labels, while Plick's
+        # form uses Man/Kvinna/Unisex. Map both vocabularies to Plick's IDs.
+        gender_aliases={
+            "dam":"F","flicka":"F","flickor":"F","kvinna":"F","kvinnor":"F","female":"F","woman":"F","women":"F",
+            "herr":"M","herre":"M","man":"M","män":"M","male":"M","mens":"M",
+            "unisex":"U",
+        }
+        available_gender_ids={opt["id"] for opt in options["genders"]}
+        mapped_gender=list(dict.fromkeys(gender_aliases[norm(value)] for value in genders if norm(value) in gender_aliases and gender_aliases[norm(value)] in available_gender_ids))
         params.extend(("sex[]",x) for x in mapped_gender)
         if genders and len(mapped_gender)==len(genders): applied.append("genders")
         out=[]
