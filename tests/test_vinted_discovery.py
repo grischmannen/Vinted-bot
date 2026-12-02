@@ -71,6 +71,33 @@ class VintedDiscoveryTests(unittest.TestCase):
         self.assertTrue(matches(nudie_item, {"keywords": ["jeans"], "brands": brands}))
         self.assertTrue(matches(levis_item, {"keywords": ["jeans"], "brands": brands}))
 
+    def test_plick_json_normalizes_and_maps_shared_filters(self):
+        item = main.normalize_plick_item({
+            "id": "plick-1", "name": "Levi's 501", "price": {"amount": "450"},
+            "image": {"url": "https://p-cdn.plick.se/item.jpg"}, "url": "https://plick.se/item/1",
+            "brand": {"name": "Levi's"}, "size": "W32", "condition": "Ny",
+            "category": {"name": "Jeans & Byxor"},
+        })
+        self.assertEqual(item["platform"], "Plick")
+        self.assertEqual(item["price"], 450)
+        self.assertTrue(matches(item, {"keywords": ["501"], "brands": ["Levis"],
+                                       "categories": ["Herr > Kläder > Jeans"],
+                                       "conditions": ["Ny utan prislapp"]}))
+
+    def test_plick_query_parses_standard_json_list(self):
+        data = {"listings": [{"id": "plick-2", "title": "Nudie jeans", "price": 300,
+                              "url": "https://plick.se/item/2", "brand": "Nudie Jeans"}]}
+        with patch.object(main, "plick_json_url", return_value="https://approved.example/items?page={page}&query={query}"), \
+             patch.object(main, "plick_json_get", return_value=data):
+            rows = main.plick_query_results({"keywords": ["jeans"], "brands": ["Nudie"]})
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["source_id"], "plick-2")
+
+    def test_plick_platform_can_be_selected_without_an_api_key(self):
+        platforms, markets = main.requested_platforms({"markets": ["Plick", "Vinted Sverige"]})
+        self.assertEqual(platforms, ["Plick", "Vinted"])
+        self.assertEqual(markets, ["Plick", "Vinted Sverige"])
+
     def test_query_page_is_shared_for_five_minutes(self):
         old_path, old_postgres = main.DB_PATH, main.USE_POSTGRES
         old_env = {key: os.environ.get(key) for key in ("BOOTSTRAP_ADMIN_CODE", "APP_ENCRYPTION_KEY")}

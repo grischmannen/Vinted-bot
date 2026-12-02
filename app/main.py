@@ -16,7 +16,7 @@ from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, quote, urlencode, urlsplit, urlunsplit
 
 import httpx
 import psycopg
@@ -31,9 +31,9 @@ ROOT = Path(__file__).resolve().parent
 DB_PATH = os.getenv("DATABASE_PATH", str(ROOT.parent / "market-search.db"))
 DATABASE_URL = os.getenv("DATABASE_URL", "").replace("postgres://", "postgresql://", 1)
 USE_POSTGRES = DATABASE_URL.startswith(("postgres://", "postgresql://"))
-PLATFORMS = ["Vinted"]
-MARKET_TO_PLATFORM = {"vinted sverige":"Vinted"}
-PLATFORM_TO_MARKET = {"Vinted":"Vinted Sverige"}
+PLATFORMS = ["Vinted", "Plick"]
+MARKET_TO_PLATFORM = {"vinted sverige":"Vinted", "plick":"Plick"}
+PLATFORM_TO_MARKET = {"Vinted":"Vinted Sverige", "Plick":"Plick"}
 VINTED_SESSION = None
 VINTED_SESSION_LOCK = threading.Lock()
 VINTED_FACET_CACHE: dict[tuple[str,str],tuple[float,list[dict[str,Any]]]] = {}
@@ -45,6 +45,12 @@ VINTED_DISCOVERY_PAGE_LIMIT = 12
 VINTED_REQUEST_LOCK = threading.Lock()
 VINTED_LAST_REQUEST_AT = 0.0
 VINTED_MIN_REQUEST_GAP = 1.5
+PLICK_DISCOVERY_INTERVAL = 300
+PLICK_DISCOVERY_LOCK = threading.Lock()
+PLICK_DISCOVERY_BACKOFF_UNTIL = 0.0
+PLICK_REQUEST_LOCK = threading.Lock()
+PLICK_LAST_REQUEST_AT = 0.0
+PLICK_MIN_REQUEST_GAP = 2.0
 CATEGORY_GROUPS = [
     ("Tröjor & hoodies", ("tröja", "tröjor", "tjocktröja", "tjocktröjor", "hoodie", "hoodies", "sweatshirt", "sweatshirts", "sweater", "jumper", "kofta", "koftor", "stickat", "cardigan", "knitwear", "sweaters", "knits", "crewnecks", "pullovers")),
     ("Jeans & byxor", ("jeans", "denim", "byxa", "byxor", "trousers", "pants", "chinos", "leggings", "bottoms", "joggers")),
@@ -135,7 +141,8 @@ def reset_existing_app_data_if_requested():
     if not token: return
     tables=("api_request_metrics","api_failure_logs","api_limits","connector_status",
             "email_outbox","items","searches","user_sessions","settings","app_users",
-            "vinted_catalog_items","vinted_query_cache","vinted_discovery_state")
+            "vinted_catalog_items","vinted_query_cache","vinted_discovery_state",
+            "plick_catalog_items","plick_fetch_errors","plick_discovery_state")
     with db() as c:
         c.execute("CREATE TABLE IF NOT EXISTS app_system_guard(reset_token TEXT PRIMARY KEY,completed_at TEXT NOT NULL)")
         done=c.execute("SELECT 1 FROM app_system_guard WHERE reset_token=?",(token,)).fetchone()
@@ -160,6 +167,9 @@ def init_db():
             "CREATE TABLE IF NOT EXISTS vinted_query_cache(query_key TEXT PRIMARY KEY,payload TEXT NOT NULL,fetched_at DOUBLE PRECISION NOT NULL)",
             "CREATE TABLE IF NOT EXISTS vinted_fetch_errors(id BIGSERIAL PRIMARY KEY,occurred_at TEXT NOT NULL,endpoint TEXT NOT NULL,query_text TEXT NOT NULL DEFAULT '',status_code INTEGER,error TEXT NOT NULL,retry_after INTEGER)",
             "CREATE TABLE IF NOT EXISTS vinted_discovery_state(key TEXT PRIMARY KEY,value TEXT NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS plick_catalog_items(source_id TEXT PRIMARY KEY,payload TEXT NOT NULL,first_seen TEXT NOT NULL,last_seen TEXT NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS plick_fetch_errors(id BIGSERIAL PRIMARY KEY,occurred_at TEXT NOT NULL,endpoint TEXT NOT NULL,query_text TEXT NOT NULL DEFAULT '',status_code INTEGER,error TEXT NOT NULL,retry_after INTEGER)",
+            "CREATE TABLE IF NOT EXISTS plick_discovery_state(key TEXT PRIMARY KEY,value TEXT NOT NULL)",
             "CREATE INDEX IF NOT EXISTS idx_searches_due ON searches(last_poll,interval_seconds)",
             "CREATE INDEX IF NOT EXISTS idx_items_search_seen ON items(search_id,first_seen DESC,id DESC)",
             "CREATE INDEX IF NOT EXISTS idx_items_search_status_seen ON items(search_id,status,first_seen DESC,id DESC)",
@@ -169,7 +179,7 @@ def init_db():
             for statement in statements:c.execute(statement)
         with db() as c:
             for table in ("api_request_metrics","api_failure_logs","api_limits","connector_status"): c.execute(f"DROP TABLE IF EXISTS {table}")
-            c.execute("DELETE FROM settings WHERE substr(key,1,7)='secret:' AND key NOT IN ('secret:RESEND_API_KEY','secret:RESEND_FROM_EMAIL')")
+            c.execute("DELETE FROM settings WHERE substr(key,1,7)='secret:' AND key NOT IN ('secret:RESEND_API_KEY','secret:RESEND_FROM_EMAIL','secret:PLICK_JSON_URL')")
         bootstrap_admin()
         return
     with db() as c:
@@ -184,6 +194,9 @@ def init_db():
         CREATE TABLE IF NOT EXISTS vinted_query_cache(query_key TEXT PRIMARY KEY,payload TEXT NOT NULL,fetched_at REAL NOT NULL);
         CREATE TABLE IF NOT EXISTS vinted_fetch_errors(id INTEGER PRIMARY KEY,occurred_at TEXT NOT NULL,endpoint TEXT NOT NULL,query_text TEXT NOT NULL DEFAULT '',status_code INTEGER,error TEXT NOT NULL,retry_after INTEGER);
         CREATE TABLE IF NOT EXISTS vinted_discovery_state(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS plick_catalog_items(source_id TEXT PRIMARY KEY,payload TEXT NOT NULL,first_seen TEXT NOT NULL,last_seen TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS plick_fetch_errors(id INTEGER PRIMARY KEY,occurred_at TEXT NOT NULL,endpoint TEXT NOT NULL,query_text TEXT NOT NULL DEFAULT '',status_code INTEGER,error TEXT NOT NULL,retry_after INTEGER);
+        CREATE TABLE IF NOT EXISTS plick_discovery_state(key TEXT PRIMARY KEY,value TEXT NOT NULL);
         CREATE INDEX IF NOT EXISTS idx_searches_due ON searches(last_poll,interval_seconds);
         CREATE INDEX IF NOT EXISTS idx_items_search_seen ON items(search_id,first_seen DESC,id DESC);
         CREATE INDEX IF NOT EXISTS idx_items_search_status_seen ON items(search_id,status,first_seen DESC,id DESC);
@@ -192,7 +205,7 @@ def init_db():
     with db() as c:
         for table in ("api_request_metrics","api_failure_logs","api_limits","connector_status"):
             c.execute(f"DROP TABLE IF EXISTS {table}")
-        c.execute("DELETE FROM settings WHERE substr(key,1,7)='secret:' AND key NOT IN ('secret:RESEND_API_KEY','secret:RESEND_FROM_EMAIL')")
+        c.execute("DELETE FROM settings WHERE substr(key,1,7)='secret:' AND key NOT IN ('secret:RESEND_API_KEY','secret:RESEND_FROM_EMAIL','secret:PLICK_JSON_URL')")
     bootstrap_admin()
 
 
@@ -452,6 +465,118 @@ def log_vinted_fetch_error(endpoint:str,query:str,status_code:int|None,error:str
             c.execute("DELETE FROM vinted_fetch_errors WHERE id NOT IN (SELECT id FROM vinted_fetch_errors ORDER BY id DESC LIMIT 500)")
     except Exception as exc:
         print("vinted error log:",type(exc).__name__)
+
+
+def plick_json_url() -> str:
+    """The approved Plick JSON feed. Supports {page} and {query} placeholders."""
+    value=(secret_or_env("PLICK_JSON_URL") or "").strip()
+    if not value:return ""
+    parsed=urlsplit(value)
+    if parsed.scheme!="https" or not parsed.netloc:
+        raise RuntimeError("PLICK_JSON_URL måste vara en fullständig HTTPS-adress.")
+    return value
+
+
+def log_plick_fetch_error(endpoint:str,query:str,status_code:int|None,error:str,retry_after:int|None):
+    try:
+        with db() as c:
+            c.execute("INSERT INTO plick_fetch_errors(occurred_at,endpoint,query_text,status_code,error,retry_after) VALUES(?,?,?,?,?,?)",
+                      (now(),endpoint[:180],query[:160],status_code,str(error)[:500],retry_after))
+            c.execute("DELETE FROM plick_fetch_errors WHERE id NOT IN (SELECT id FROM plick_fetch_errors ORDER BY id DESC LIMIT 500)")
+    except Exception as exc:
+        print("plick error log:",type(exc).__name__)
+
+
+def plick_json_get(query:str="",page:int=1) -> Any:
+    """Read Plick's approved JSON feed without credentials or user sessions."""
+    global PLICK_LAST_REQUEST_AT
+    template=plick_json_url()
+    if not template:return None
+    page=max(1,int(page)); query=str(query or "").strip()
+    if "{page}" in template or "{query}" in template:
+        endpoint=template.replace("{page}",quote(str(page),safe="")).replace("{query}",quote(query,safe=""))
+    else:
+        parsed=urlsplit(template)
+        params=parse_qs(parsed.query,keep_blank_values=True)
+        params.setdefault("page",[str(page)])
+        endpoint=urlunsplit((parsed.scheme,parsed.netloc,parsed.path,urlencode(params,doseq=True),parsed.fragment))
+    with PLICK_REQUEST_LOCK:
+        wait=PLICK_MIN_REQUEST_GAP-(time.monotonic()-PLICK_LAST_REQUEST_AT)
+        if wait>0:time.sleep(wait)
+        PLICK_LAST_REQUEST_AT=time.monotonic()
+    try:
+        response=httpx.get(endpoint,headers={"Accept":"application/json","User-Agent":"Market-search/1.0 (approved Plick JSON integration)"},timeout=20)
+        if response.status_code in (403,429):
+            retry=max(300,min(3600,int(response.headers.get("retry-after","300"))))
+            log_plick_fetch_error(endpoint,query,response.status_code,"Plick begränsade JSON-hämtningen.",retry)
+            error=RuntimeError(f"Plick begränsade JSON-hämtningen (HTTP {response.status_code}).")
+            error.retry_after=retry
+            raise error
+        response.raise_for_status()
+        return response.json()
+    except RuntimeError:raise
+    except (httpx.HTTPError,ValueError) as exc:
+        log_plick_fetch_error(endpoint,query,None,type(exc).__name__,None)
+        raise RuntimeError(f"Plick JSON-hämtning misslyckades: {type(exc).__name__}.") from exc
+
+
+def plick_rows(data:Any) -> list[dict[str,Any]]:
+    if isinstance(data,list):return [row for row in data if isinstance(row,dict)]
+    if not isinstance(data,dict):return []
+    for key in ("items","listings","products","results","data"):
+        value=data.get(key)
+        if isinstance(value,list):return [row for row in value if isinstance(row,dict)]
+        if isinstance(value,dict):
+            rows=plick_rows(value)
+            if rows:return rows
+    return []
+
+
+def plick_value(value:Any) -> str:
+    if isinstance(value,dict):return str(value.get("name") or value.get("title") or value.get("label") or value.get("value") or "")
+    return str(value or "")
+
+
+def normalize_plick_item(row:dict[str,Any]) -> dict[str,Any] | None:
+    source_id=str(row.get("id") or row.get("uuid") or row.get("item_id") or row.get("listing_id") or "").strip()
+    title=str(row.get("title") or row.get("name") or row.get("headline") or "").strip()
+    if not source_id or not title:return None
+    price_value=row.get("price") or row.get("amount") or row.get("price_amount")
+    if isinstance(price_value,dict):price_value=price_value.get("amount") or price_value.get("value") or price_value.get("price")
+    try:price=float(str(price_value).replace(",",".")) if price_value not in (None,"") else None
+    except (TypeError,ValueError):price=None
+    photo=row.get("photo") or row.get("image") or row.get("cover") or row.get("thumbnail")
+    if isinstance(photo,list):photo=photo[0] if photo else None
+    if isinstance(photo,dict):photo=photo.get("url") or photo.get("src") or photo.get("original")
+    url=str(row.get("url") or row.get("web_url") or row.get("share_url") or "").strip()
+    slug=str(row.get("slug") or "").strip()
+    if not url and slug:url="https://plick.se/annons/"+slug
+    if not url:url="https://plick.se/"
+    category=plick_value(row.get("category") or row.get("category_name") or row.get("category_path"))
+    return {"platform":"Plick","source_id":source_id,"title":title,
+            "description":str(row.get("description") or row.get("text") or ""),"price":price,
+            "currency":str(row.get("currency") or "SEK"),"image":str(photo or "") or None,"url":url,
+            "brand":plick_value(row.get("brand") or row.get("brand_name")) or None,
+            "size":plick_value(row.get("size") or row.get("size_name")) or None,
+            "condition":plick_value(row.get("condition") or row.get("condition_name") or row.get("status")) or None,
+            "category":category,"color":plick_value(row.get("color") or row.get("color_name")),
+            "material":plick_value(row.get("material") or row.get("material_name")),
+            "status":"sold" if str(row.get("status") or "").casefold() in {"sold","sold_out","inactive","removed"} else "unknown"}
+
+
+def plick_discovery_page(page:int=1) -> list[dict[str,Any]]:
+    data=plick_json_get("",page)
+    return [item for row in plick_rows(data) if (item:=normalize_plick_item(row))]
+
+
+def plick_query_results(filters:dict[str,Any]) -> list[dict[str,Any]]:
+    raw=filters.get("keywords") or filters.get("brands") or []
+    if isinstance(raw,str):raw=[part.strip() for part in raw.replace(";",",").split(",") if part.strip()]
+    query=" ".join(str(raw[0]).split()) if raw else ""
+    if not plick_json_url():
+        with db() as c:rows=c.execute("SELECT payload FROM plick_catalog_items ORDER BY first_seen DESC LIMIT 2000").fetchall()
+        return [item for row in rows if (item:=json.loads(row[0])) and matches(item,filters)]
+    return [item for row in plick_rows(plick_json_get(query,1)) if (item:=normalize_plick_item(row)) and matches(item,filters)]
 
 
 def vinted_catalogs() -> list[dict[str,Any]]:
@@ -782,10 +907,51 @@ def poll_vinted_discovery(force:bool=False)->int:
         VINTED_DISCOVERY_LOCK.release()
 
 
+def poll_plick_discovery(force:bool=False)->int:
+    """Fetch the approved Plick JSON feed once and fan new listings out to watches."""
+    global PLICK_DISCOVERY_BACKOFF_UNTIL
+    if not plick_json_url():return 0
+    if not PLICK_DISCOVERY_LOCK.acquire(blocking=False):return 0
+    try:
+        current_epoch=time.time()
+        if current_epoch<PLICK_DISCOVERY_BACKOFF_UNTIL:return 0
+        with db() as c:
+            last_attempt=c.execute("SELECT value FROM plick_discovery_state WHERE key='last_attempt_epoch'").fetchone()
+            if not force and last_attempt and current_epoch-float(last_attempt[0])<PLICK_DISCOVERY_INTERVAL:return 0
+            c.execute("INSERT INTO plick_discovery_state(key,value) VALUES('last_attempt_epoch',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",(str(current_epoch),))
+            known={str(row[0]) for row in c.execute("SELECT source_id FROM plick_catalog_items").fetchall()}
+            searches=[dict(row) for row in c.execute("SELECT s.* FROM searches s JOIN app_users u ON u.id=s.user_id WHERE u.is_active=1").fetchall()]
+        rows=plick_discovery_page(1)
+        total_new=0
+        for item in rows:
+            source_id=item["source_id"]
+            if source_id in known:continue
+            known.add(source_id);total_new+=1
+            with db() as c:
+                c.execute("INSERT INTO plick_catalog_items(source_id,payload,first_seen,last_seen) VALUES(?,?,?,?) ON CONFLICT(source_id) DO NOTHING",(source_id,json.dumps(item,ensure_ascii=False),now(),now()))
+            for search in searches:
+                if "Plick" not in json.loads(search["platforms"]):continue
+                filters=json.loads(search["filters"] or "{}")
+                if matches(item,filters):record_items(search["id"],[item],queue_email=True,expected_filters=filters,expected_platforms=json.loads(search["platforms"]))
+        with db() as c:
+            c.execute("DELETE FROM plick_catalog_items WHERE first_seen<?",((datetime.now(timezone.utc)-timedelta(days=14)).isoformat(),))
+            c.execute("INSERT INTO plick_discovery_state(key,value) VALUES('last_success',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",(now(),))
+        PLICK_DISCOVERY_BACKOFF_UNTIL=0
+        return total_new
+    except Exception as exc:
+        retry=getattr(exc,"retry_after",None)
+        PLICK_DISCOVERY_BACKOFF_UNTIL=time.time()+max(PLICK_DISCOVERY_INTERVAL,int(retry or 0))
+        with db() as c:c.execute("INSERT INTO plick_discovery_state(key,value) VALUES('last_error',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",(str(exc)[:300],))
+        raise
+    finally:
+        PLICK_DISCOVERY_LOCK.release()
+
+
 def search_platform(platform: str, filters: dict[str, Any], sort: str = "newest") -> list[dict[str, Any]]:
-    if platform!="Vinted": return []
+    if platform not in {"Vinted","Plick"}: return []
     with db() as c:
-        rows=c.execute("SELECT payload FROM vinted_catalog_items ORDER BY first_seen DESC LIMIT 2000").fetchall()
+        table="vinted_catalog_items" if platform=="Vinted" else "plick_catalog_items"
+        rows=c.execute(f"SELECT payload FROM {table} ORDER BY first_seen DESC LIMIT 2000").fetchall()
     items=[]
     for row in rows:
         try: item=json.loads(row[0])
@@ -798,8 +964,12 @@ def search_platform(platform: str, filters: dict[str, Any], sort: str = "newest"
 
 def seed_search_from_vinted_cache(search_id:int):
     with db() as c:
-        search=c.execute("SELECT filters FROM searches WHERE id=?",(search_id,)).fetchone()
-        rows=c.execute("SELECT payload FROM vinted_catalog_items ORDER BY first_seen DESC LIMIT 2000").fetchall()
+        search=c.execute("SELECT filters,platforms FROM searches WHERE id=?",(search_id,)).fetchone()
+        rows=[]
+        if search and "Vinted" in json.loads(search["platforms"]):
+            rows.extend(c.execute("SELECT payload FROM vinted_catalog_items ORDER BY first_seen DESC LIMIT 2000").fetchall())
+        if search and "Plick" in json.loads(search["platforms"]):
+            rows.extend(c.execute("SELECT payload FROM plick_catalog_items ORDER BY first_seen DESC LIMIT 2000").fetchall())
     if not search:return
     filters=json.loads(search["filters"])
     matches_found=[]
@@ -825,23 +995,55 @@ def share_vinted_query_results(items:list[dict[str,Any]]):
             c.execute("INSERT INTO vinted_catalog_items(source_id,payload,first_seen,last_seen) VALUES(?,?,?,?) ON CONFLICT(source_id) DO UPDATE SET payload=excluded.payload,last_seen=excluded.last_seen",
                 (source_id,json.dumps(clean,ensure_ascii=False),stamp,stamp))
     for search in searches:
+        platforms=json.loads(search["platforms"] or "[]")
+        if "Vinted" not in platforms:continue
         try:filters=json.loads(search["filters"] or "{}")
         except (TypeError,ValueError):continue
         matches_found=[item for item in shared if matches(item,filters)]
         if matches_found:
-            record_items(search["id"],matches_found,queue_email=False,expected_filters=filters,expected_platforms=["Vinted"])
+            record_items(search["id"],matches_found,queue_email=False,expected_filters=filters,expected_platforms=platforms)
+
+
+def share_plick_query_results(items:list[dict[str,Any]]):
+    if not items:return
+    stamp=now()
+    shared=[]
+    with db() as c:
+        searches=[dict(row) for row in c.execute("SELECT s.* FROM searches s JOIN app_users u ON u.id=s.user_id WHERE u.is_active=1").fetchall()]
+        for item in items:
+            source_id=str(item.get("source_id") or "")
+            if not source_id:continue
+            shared.append(item)
+            c.execute("INSERT INTO plick_catalog_items(source_id,payload,first_seen,last_seen) VALUES(?,?,?,?) ON CONFLICT(source_id) DO UPDATE SET payload=excluded.payload,last_seen=excluded.last_seen",
+                (source_id,json.dumps(item,ensure_ascii=False),stamp,stamp))
+    for search in searches:
+        platforms=json.loads(search["platforms"] or "[]")
+        if "Plick" not in platforms:continue
+        try:filters=json.loads(search["filters"] or "{}")
+        except (TypeError,ValueError):continue
+        matches_found=[item for item in shared if matches(item,filters)]
+        if matches_found:
+            record_items(search["id"],matches_found,queue_email=False,expected_filters=filters,expected_platforms=platforms)
 
 
 def hydrate_watch_from_vinted(search_id:int) -> int:
     """Populate a new or edited watch from the same direct Vinted query as Search."""
     with db() as c:
-        search=c.execute("SELECT filters FROM searches WHERE id=?",(search_id,)).fetchone()
+        search=c.execute("SELECT filters,platforms FROM searches WHERE id=?",(search_id,)).fetchone()
     if not search:return 0
     try:
         filters=json.loads(search["filters"] or "{}")
-        rows=vinted_query_results(filters)
-        share_vinted_query_results(rows)
-        return len(rows)
+        platforms=json.loads(search["platforms"] or "[]")
+        total=0
+        if "Vinted" in platforms:
+            rows=vinted_query_results(filters)
+            share_vinted_query_results(rows)
+            total+=len(rows)
+        if "Plick" in platforms:
+            rows=plick_query_results(filters)
+            share_plick_query_results(rows)
+            total+=len(rows)
+        return total
     except Exception as exc:
         # A temporary Vinted error must not prevent the watch from being saved.
         print("vinted watch hydration:",str(exc)[:300])
@@ -873,7 +1075,7 @@ def matches(item: dict[str,Any], f:dict[str,Any]) -> bool:
             matched=any(brand_norm(v) in listed or (brand_norm(v).startswith("eu") and listed==brand_norm(v)[2:]) for v in vals)
         elif k=="conditions":
             item_condition=normalize_category(item.get("condition"))
-            equivalents={"bra":{"bra","gottskick"},"gottskick":{"bra","gottskick"},"mycketbra":{"mycketbra","verygood"},"verygood":{"mycketbra","verygood"},"nyutanprislapp":{"nyutanprislapp","nyutanlappar","newwithouttags"},"nyutanlappar":{"nyutanprislapp","nyutanlappar","newwithouttags"},"newwithouttags":{"nyutanprislapp","nyutanlappar","newwithouttags"}}
+            equivalents={"bra":{"bra","gottskick","braskick"},"gottskick":{"bra","gottskick","braskick"},"braskick":{"bra","gottskick","braskick"},"mycketbra":{"mycketbra","verygood","mycketbraskick"},"verygood":{"mycketbra","verygood","mycketbraskick"},"mycketbraskick":{"mycketbra","verygood","mycketbraskick"},"nymedprislapp":{"nymedprislapp","nyutanprislapp","nyutanlappar","newwithouttags","ny","nyttskick"},"nyutanprislapp":{"nymedprislapp","nyutanprislapp","nyutanlappar","newwithouttags","ny","nyttskick"},"nyutanlappar":{"nymedprislapp","nyutanprislapp","nyutanlappar","newwithouttags","ny","nyttskick"},"newwithouttags":{"nymedprislapp","nyutanprislapp","nyutanlappar","newwithouttags","ny","nyttskick"},"ny":{"nymedprislapp","nyutanprislapp","nyutanlappar","newwithouttags","ny","nyttskick"},"nyttskick":{"nymedprislapp","nyutanprislapp","nyutanlappar","newwithouttags","ny","nyttskick"}}
             matched=any(item_condition in equivalents.get(normalize_category(v),{normalize_category(v)}) for v in vals)
         elif k=="categories":
             item_categories=values(item.get("category"))
@@ -886,7 +1088,7 @@ def matches(item: dict[str,Any], f:dict[str,Any]) -> bool:
                 selected_leaf=normalize_category(selected_path.split(">")[-1])
                 native_leaf=normalize_category(native_path.split(">")[-1])
                 return native_leaf==selected_leaf or (selected_leaf and native_leaf.endswith(selected_leaf))
-            matched=any(matches_official_path(selected,native) for selected in vals for native in item_categories)
+            matched=any((category_matches(selected,native) if item.get("platform")=="Plick" else matches_official_path(selected,native)) for selected in vals for native in item_categories)
         elif k=="genders":
             def gender_family(value):
                 normalized=normalize_category(value)
@@ -1005,7 +1207,9 @@ def record_item(search_id:int,item:dict[str,Any],queue_email:bool=True):
 async def refresh_search(search_id:int,suppress_email:bool=False):
     with db() as c: row=c.execute("SELECT * FROM searches WHERE id=?",(search_id,)).fetchone()
     if row:
-        await asyncio.to_thread(poll_vinted_discovery,True)
+        platforms=json.loads(row["platforms"] or "[]")
+        if "Vinted" in platforms: await asyncio.to_thread(poll_vinted_discovery,True)
+        if "Plick" in platforms: await asyncio.to_thread(poll_plick_discovery,True)
         with db() as c: c.execute("UPDATE searches SET last_poll=? WHERE id=?",(time.time(),search_id))
         if not suppress_email: await asyncio.to_thread(dispatch_due_email_digests)
 
@@ -1131,6 +1335,7 @@ async def scheduler():
             if stamp>=next_catalog_poll:
                 try:
                     await asyncio.to_thread(poll_vinted_discovery)
+                    await asyncio.to_thread(poll_plick_discovery)
                     next_catalog_poll=stamp+VINTED_DISCOVERY_INTERVAL
                     with db() as c: c.execute("UPDATE searches SET last_poll=?",(stamp,))
                 except Exception as exc:
@@ -1224,30 +1429,39 @@ def home(request:Request):
 def list_searches(user=Depends(require_user)):
     with db() as c:return [dict(r) for r in c.execute("SELECT * FROM searches WHERE user_id=? ORDER BY id",(user["id"],))]
 
+
+def requested_platforms(payload:dict[str,Any]) -> tuple[list[str],list[str]]:
+    markets=[str(m).strip() for m in payload.get("markets",[]) if str(m).strip()]
+    platforms=list(dict.fromkeys(MARKET_TO_PLATFORM.get(m.casefold()) for m in markets if MARKET_TO_PLATFORM.get(m.casefold())))
+    if not platforms:raise HTTPException(400,"Välj minst en marknad.")
+    return platforms,[PLATFORM_TO_MARKET[platform] for platform in platforms]
+
 @app.post("/api/instant-search")
 async def instant_search(payload:dict[str,Any],user=Depends(require_user)):
     if not user.get("api_access",1): raise HTTPException(403,"API-sökning är avstängd för ditt konto.")
     filters=payload.get("filters") or {}; sort=payload.get("sort","newest")
     if sort not in {"newest","cheapest","expensive"}: raise HTTPException(400,"Ogiltig sortering")
-    platforms=list(dict.fromkeys(MARKET_TO_PLATFORM.get(str(m).casefold()) for m in payload.get("markets",[]) if MARKET_TO_PLATFORM.get(str(m).casefold())))
-    if not platforms: raise HTTPException(400,"Välj Vinted Sverige")
-    discovery_error=None
-    try:
-        await asyncio.to_thread(poll_vinted_discovery,True)
-    except Exception as exc:
-        discovery_error=str(exc)[:240]
-    try:
-        query_items=await asyncio.to_thread(vinted_query_results,filters)
-        await asyncio.to_thread(share_vinted_query_results,query_items)
-    except Exception as exc:
-        query_items=[]
-        if not discovery_error:discovery_error=str(exc)[:240]
+    platforms,_=requested_platforms(payload)
+    discovery_errors=[]
+    query_items={"Vinted":[],"Plick":[]}
+    if "Vinted" in platforms:
+        try:
+            await asyncio.to_thread(poll_vinted_discovery,True)
+            query_items["Vinted"]=await asyncio.to_thread(vinted_query_results,filters)
+            await asyncio.to_thread(share_vinted_query_results,query_items["Vinted"])
+        except Exception as exc:discovery_errors.append({"platform":"Vinted","error":str(exc)[:240]})
+    if "Plick" in platforms:
+        try:
+            await asyncio.to_thread(poll_plick_discovery,True)
+            query_items["Plick"]=await asyncio.to_thread(plick_query_results,filters)
+            await asyncio.to_thread(share_plick_query_results,query_items["Plick"])
+        except Exception as exc:discovery_errors.append({"platform":"Plick","error":str(exc)[:240]})
     async def fetch(platform):
         try:
             rows=await asyncio.to_thread(search_platform,platform,filters,sort)
-            if platform=="Vinted":
+            if platform in query_items:
                 by_id={item["source_id"]:item for item in rows}
-                by_id.update({item["source_id"]:item for item in query_items})
+                by_id.update({item["source_id"]:item for item in query_items[platform]})
                 rows=list(by_id.values())
             return (platform,[item for item in rows if item.get("status")!="sold" and matches(item,filters)],None)
         except Exception as exc: return (platform,[],str(exc)[:240])
@@ -1256,8 +1470,7 @@ async def instant_search(payload:dict[str,Any],user=Depends(require_user)):
     for platform,rows,error in results:
         items.extend(rows)
         if error: errors.append({"platform":platform,"error":error})
-    if discovery_error and not errors:
-        errors.append({"platform":"Vinted","error":discovery_error})
+    errors.extend(discovery_errors)
     def price(item):
         try: return float(item["price"]) if item.get("price") is not None else None
         except (TypeError,ValueError): return None
@@ -1288,8 +1501,7 @@ async def create_search(payload:dict[str,Any],user=Depends(require_user)):
         requested_interval=int(payload.get("interval_seconds",max(300,int(defaults["default_interval_seconds"]))))
         interval=max(300,user["min_interval_seconds"],min(86400,requested_interval))
     except (TypeError,ValueError): raise HTTPException(400,"Ogiltigt uppdateringsintervall")
-    markets=["Vinted Sverige"]
-    selected_platforms=["Vinted"]
+    selected_platforms,markets=requested_platforms(payload)
     with db() as c:
         row=c.execute("INSERT INTO searches(user_id,name,filters,platforms,markets,sort,interval_seconds,email_notifications_enabled,created_at) VALUES(?,?,?,?,?,?,?,?,?) RETURNING id",(user["id"],name,json.dumps(payload.get("filters",{})),json.dumps(selected_platforms),json.dumps(markets),payload.get("sort","newest"),interval,int(bool(payload.get("email_notifications_enabled",True))),now())).fetchone()
     search_id=int(row["id"])
@@ -1303,8 +1515,7 @@ async def edit_search(sid:int,payload:dict[str,Any],user=Depends(require_user)):
     raw_name=payload.get("name","Ny bevakning")
     name=str(raw_name).strip()[:80]
     if not name: raise HTTPException(400,"Namn krävs")
-    markets=["Vinted Sverige"]
-    selected_platforms=["Vinted"]
+    selected_platforms,markets=requested_platforms(payload)
     sort=payload.get("sort","newest")
     if sort not in {"newest","cheapest","expensive"}: raise HTTPException(400,"Ogiltig sortering")
     try: interval=max(300,user["min_interval_seconds"],min(86400,int(payload.get("interval_seconds",300))))
@@ -1561,7 +1772,7 @@ def save_general(payload: dict[str, Any],user=Depends(require_admin)):
 
 @app.put("/api/settings/keys")
 def save_api_keys(payload: dict[str, Any],user=Depends(require_admin)):
-    allowed = {"RESEND_API_KEY", "RESEND_FROM_EMAIL"}
+    allowed = {"RESEND_API_KEY", "RESEND_FROM_EMAIL", "PLICK_JSON_URL"}
     cipher = fernet()
     with db() as c:
         for name in allowed:
@@ -1576,7 +1787,7 @@ def save_api_keys(payload: dict[str, Any],user=Depends(require_admin)):
 
 @app.delete("/api/settings/keys/{name}")
 def delete_api_key(name: str,user=Depends(require_admin)):
-    allowed = {"RESEND_API_KEY", "RESEND_FROM_EMAIL"}
+    allowed = {"RESEND_API_KEY", "RESEND_FROM_EMAIL", "PLICK_JSON_URL"}
     if name not in allowed:
         raise HTTPException(404, "Nyckeln hittades inte")
     with db() as c:
