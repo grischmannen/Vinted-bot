@@ -127,6 +127,36 @@ class VintedDiscoveryTests(unittest.TestCase):
                     if value is None: os.environ.pop(key, None)
                     else: os.environ[key] = value
 
+    def test_new_watch_is_hydrated_from_the_direct_vinted_query(self):
+        old_path, old_postgres = main.DB_PATH, main.USE_POSTGRES
+        old_env = {key: os.environ.get(key) for key in ("BOOTSTRAP_ADMIN_CODE", "APP_ENCRYPTION_KEY")}
+        with tempfile.TemporaryDirectory() as temp_dir:
+            main.DB_PATH = str(Path(temp_dir) / "hydrate.db")
+            main.USE_POSTGRES = False
+            os.environ["BOOTSTRAP_ADMIN_CODE"] = "test-admin"
+            os.environ["APP_ENCRYPTION_KEY"] = Fernet.generate_key().decode()
+            try:
+                main.init_db()
+                filters = {"keywords": ["jeans"], "brands": ["Nudie"]}
+                item = {"platform": "Vinted", "source_id": "456", "title": "Nudie Jeans Lean Dean",
+                        "brand": "Nudie Jeans", "price": 40, "currency": "SEK",
+                        "url": "https://www.vinted.se/items/456", "_filters_applied": ["brands"]}
+                with main.db() as connection:
+                    user = connection.execute("SELECT id FROM app_users LIMIT 1").fetchone()
+                    connection.execute("INSERT INTO searches(user_id,name,filters,platforms,markets,sort,interval_seconds,email_notifications_enabled,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+                        (user["id"], "Jeans", json.dumps(filters), '["Vinted"]', '["Vinted Sverige"]', "newest", 300, 0, main.now()))
+                    search_id = connection.execute("SELECT id FROM searches ORDER BY id DESC LIMIT 1").fetchone()["id"]
+                with patch.object(main, "vinted_query_results", return_value=[item]) as query:
+                    self.assertEqual(main.hydrate_watch_from_vinted(search_id), 1)
+                self.assertEqual(query.call_args.args[0], filters)
+                with main.db() as connection:
+                    self.assertEqual(connection.execute("SELECT COUNT(*) FROM items WHERE search_id=?", (search_id,)).fetchone()[0], 1)
+            finally:
+                main.DB_PATH, main.USE_POSTGRES = old_path, old_postgres
+                for key, value in old_env.items():
+                    if value is None: os.environ.pop(key, None)
+                    else: os.environ[key] = value
+
     def test_text_fallback_for_vinted_filters_missing_from_broad_feed(self):
         item = {"platform": "Vinted", "title": "Black vintage leather jeans", "description": "", "brand": "", "price": 50}
         for field, selected in (("categories", "Jeans"), ("colors", "Svart"), ("materials", "Skinn"), ("special_categories", "Vintage")):

@@ -832,6 +832,22 @@ def share_vinted_query_results(items:list[dict[str,Any]]):
             record_items(search["id"],matches_found,queue_email=False,expected_filters=filters,expected_platforms=["Vinted"])
 
 
+def hydrate_watch_from_vinted(search_id:int) -> int:
+    """Populate a new or edited watch from the same direct Vinted query as Search."""
+    with db() as c:
+        search=c.execute("SELECT filters FROM searches WHERE id=?",(search_id,)).fetchone()
+    if not search:return 0
+    try:
+        filters=json.loads(search["filters"] or "{}")
+        rows=vinted_query_results(filters)
+        share_vinted_query_results(rows)
+        return len(rows)
+    except Exception as exc:
+        # A temporary Vinted error must not prevent the watch from being saved.
+        print("vinted watch hydration:",str(exc)[:300])
+        return 0
+
+
 def matches(item: dict[str,Any], f:dict[str,Any]) -> bool:
     def norm(v): return str(v or "").casefold()
     def brand_norm(v):
@@ -1276,8 +1292,10 @@ async def create_search(payload:dict[str,Any],user=Depends(require_user)):
     selected_platforms=["Vinted"]
     with db() as c:
         row=c.execute("INSERT INTO searches(user_id,name,filters,platforms,markets,sort,interval_seconds,email_notifications_enabled,created_at) VALUES(?,?,?,?,?,?,?,?,?) RETURNING id",(user["id"],name,json.dumps(payload.get("filters",{})),json.dumps(selected_platforms),json.dumps(markets),payload.get("sort","newest"),interval,int(bool(payload.get("email_notifications_enabled",True))),now())).fetchone()
-    await asyncio.to_thread(seed_search_from_vinted_cache,int(row["id"]))
-    return {"id":row["id"],"queued":True}
+    search_id=int(row["id"])
+    await asyncio.to_thread(seed_search_from_vinted_cache,search_id)
+    seeded=await asyncio.to_thread(hydrate_watch_from_vinted,search_id)
+    return {"id":search_id,"queued":True,"seeded":seeded}
 
 
 @app.put("/api/searches/{sid}")
@@ -1307,7 +1325,10 @@ async def edit_search(sid:int,payload:dict[str,Any],user=Depends(require_user)):
         # Repopulate immediately from the shared catalogue after changing
         # filters; otherwise existing matches disappear until future listings arrive.
         await asyncio.to_thread(seed_search_from_vinted_cache,sid)
-    return {"id":sid,"updated":True,"queued":True,"results_reset":filters_changed}
+        seeded=await asyncio.to_thread(hydrate_watch_from_vinted,sid)
+    else:
+        seeded=0
+    return {"id":sid,"updated":True,"queued":True,"results_reset":filters_changed,"seeded":seeded}
 
 @app.get("/api/searches/{sid}/items")
 def search_items(sid:int, sort:str|None=None,limit:int=40,offset:int=0,since:str|None=None,user=Depends(require_user)):
