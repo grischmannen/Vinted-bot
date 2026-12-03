@@ -16,7 +16,8 @@ from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, quote, urlencode, urlsplit, urlunsplit
+from html.parser import HTMLParser
+from urllib.parse import parse_qs, quote, urlencode, urljoin, urlsplit, urlunsplit
 
 import httpx
 import psycopg
@@ -51,6 +52,7 @@ PLICK_DISCOVERY_BACKOFF_UNTIL = 0.0
 PLICK_REQUEST_LOCK = threading.Lock()
 PLICK_LAST_REQUEST_AT = 0.0
 PLICK_MIN_REQUEST_GAP = 2.0
+PLICK_PUBLIC_LISTINGS_URL = "https://plick.se/produkter"
 CATEGORY_GROUPS = [
     ("Tröjor & hoodies", ("tröja", "tröjor", "tjocktröja", "tjocktröjor", "hoodie", "hoodies", "sweatshirt", "sweatshirts", "sweater", "jumper", "kofta", "koftor", "stickat", "cardigan", "knitwear", "sweaters", "knits", "crewnecks", "pullovers")),
     ("Jeans & byxor", ("jeans", "denim", "byxa", "byxor", "trousers", "pants", "chinos", "leggings", "bottoms", "joggers")),
@@ -520,6 +522,89 @@ def plick_json_get(query:str="",page:int=1) -> Any:
         raise RuntimeError(f"Plick JSON-hämtning misslyckades: {type(exc).__name__}.") from exc
 
 
+class PlickListingHTMLParser(HTMLParser):
+    """Extract public Plick listing cards from the server-rendered listing page."""
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.rows=[]; self.current=None; self.depth=0; self.field=""
+
+    def handle_starttag(self, tag, attrs):
+        values=dict(attrs)
+        classes=set(values.get("class","").split())
+        if self.current is None and tag=="div" and "listing-card-component" in classes:
+            self.current={}; self.depth=1; return
+        if self.current is None:return
+        if tag=="div":
+            self.depth+=1
+            if "listing-card-component__title" in classes:self.field="brand"
+            elif "listing-card-component__details" in classes:self.field="details"
+            elif "listing-card-component__price" in classes:self.field="price"
+        elif tag=="a":
+            href=values.get("href","")
+            if href.startswith("/") and not href.startswith("/profiler/") and "/likes" not in href:
+                self.current["url"]=urljoin("https://plick.se",href)
+        elif tag=="img" and "listing-card-component__card-image" in classes:
+            self.current["image"]=values.get("src","")
+            self.current["alt"]=values.get("alt","")
+
+    def handle_data(self, data):
+        if self.current is not None and self.field:
+            self.current[self.field]=str(self.current.get(self.field, ""))+data
+
+    def handle_endtag(self, tag):
+        if self.current is None:return
+        if tag=="div":
+            self.depth-=1
+            if self.depth<=0:
+                self.rows.append(self.current); self.current=None; self.field=""
+        elif tag in {"a","span","p"}:
+            return
+
+
+def plick_html_get(query:str="",page:int=1) -> str:
+    """Fetch Plick's approved public listing page, with no account or API key."""
+    global PLICK_LAST_REQUEST_AT
+    page=max(1,int(page)); query=str(query or "").strip()
+    params={"page":str(page)}
+    if query:params["query"]=query
+    endpoint=PLICK_PUBLIC_LISTINGS_URL+"?"+urlencode(params)
+    with PLICK_REQUEST_LOCK:
+        wait=PLICK_MIN_REQUEST_GAP-(time.monotonic()-PLICK_LAST_REQUEST_AT)
+        if wait>0:time.sleep(wait)
+        PLICK_LAST_REQUEST_AT=time.monotonic()
+    try:
+        response=httpx.get(endpoint,headers={"Accept":"text/html,application/xhtml+xml","User-Agent":"Market-search/1.0 (approved Plick listing integration)"},timeout=20)
+        if response.status_code in (403,429):
+            retry=max(300,min(3600,int(response.headers.get("retry-after","300"))))
+            log_plick_fetch_error(endpoint,query,response.status_code,"Plick begränsade annonshämtningen.",retry)
+            error=RuntimeError(f"Plick begränsade annonshämtningen (HTTP {response.status_code}).")
+            error.retry_after=retry
+            raise error
+        response.raise_for_status()
+        return response.text
+    except RuntimeError:raise
+    except httpx.HTTPError as exc:
+        log_plick_fetch_error(endpoint,query,None,type(exc).__name__,None)
+        raise RuntimeError(f"Plick-annonsinhämtning misslyckades: {type(exc).__name__}.") from exc
+
+
+def plick_html_rows(html:str) -> list[dict[str,Any]]:
+    parser=PlickListingHTMLParser(); parser.feed(html); parser.close()
+    rows=[]
+    for row in parser.rows:
+        url=str(row.get("url") or "")
+        if not url or not row.get("alt"):continue
+        slug=urlsplit(url).path.rstrip("/").split("/")[-1]
+        title,separator,description=str(row["alt"]).partition(" - ")
+        details=[part.strip() for part in str(row.get("details") or "").split("·",1)]
+        price_match=re.search(r"([0-9][0-9\s.,]*)\s*SEK",str(row.get("price") or ""),re.I)
+        rows.append({"id":slug,"title":title.strip(),"description":description.strip() if separator else "",
+            "url":url,"image":row.get("image"),"brand":str(row.get("brand") or "").strip(),
+            "size":details[0] if details else "","condition":details[1] if len(details)>1 else "",
+            "price":price_match.group(1).replace(" ","") if price_match else None})
+    return rows
+
+
 def plick_rows(data:Any) -> list[dict[str,Any]]:
     if isinstance(data,list):return [row for row in data if isinstance(row,dict)]
     if not isinstance(data,dict):return []
@@ -565,18 +650,32 @@ def normalize_plick_item(row:dict[str,Any]) -> dict[str,Any] | None:
 
 
 def plick_discovery_page(page:int=1) -> list[dict[str,Any]]:
-    data=plick_json_get("",page)
-    return [item for row in plick_rows(data) if (item:=normalize_plick_item(row))]
+    if plick_json_url():
+        data=plick_json_get("",page)
+        raw_rows=plick_rows(data)
+    else:
+        raw_rows=plick_html_rows(plick_html_get("",page))
+    return [item for row in raw_rows if (item:=normalize_plick_item(row))]
 
 
 def plick_query_results(filters:dict[str,Any]) -> list[dict[str,Any]]:
     raw=filters.get("keywords") or filters.get("brands") or []
     if isinstance(raw,str):raw=[part.strip() for part in raw.replace(";",",").split(",") if part.strip()]
-    query=" ".join(str(raw[0]).split()) if raw else ""
-    if not plick_json_url():
-        with db() as c:rows=c.execute("SELECT payload FROM plick_catalog_items ORDER BY first_seen DESC LIMIT 2000").fetchall()
-        return [item for row in rows if (item:=json.loads(row[0])) and matches(item,filters)]
-    return [item for row in plick_rows(plick_json_get(query,1)) if (item:=normalize_plick_item(row)) and matches(item,filters)]
+    queries=[]
+    for value in raw:
+        query=" ".join(str(value).split())
+        if query and query.casefold() not in {entry.casefold() for entry in queries}:queries.append(query)
+        if len(queries)>=3:break
+    if not queries:queries=[""]
+    results=[];seen=set()
+    for query in queries:
+        if plick_json_url():raw_rows=plick_rows(plick_json_get(query,1))
+        else:raw_rows=plick_html_rows(plick_html_get(query,1))
+        for row in raw_rows:
+            item=normalize_plick_item(row)
+            if item and item["source_id"] not in seen and matches(item,filters):
+                seen.add(item["source_id"]);results.append(item)
+    return results
 
 
 def vinted_catalogs() -> list[dict[str,Any]]:

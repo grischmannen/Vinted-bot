@@ -93,6 +93,20 @@ class VintedDiscoveryTests(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["source_id"], "plick-2")
 
+    def test_public_plick_listing_html_is_normalized_without_json_configuration(self):
+        html = '''<div class="listing-card-component"><div class="listing-card-component__media">
+            <a href="/byxor/nudie-jeans-plick123"><img class="listing-card-component__card-image"
+            alt="Nudie jeans - Mörkblå jeans" src="https://p-cdn.plick.se/nudie.jpg"></a></div>
+            <div class="listing-card-component__footer"><div><div class="listing-card-component__title">Nudie</div>
+            <div class="listing-card-component__details">W32 · Nytt skick</div></div>
+            <div><div class="listing-card-component__price">450 SEK</div></div></div></div>'''
+        rows = main.plick_html_rows(html)
+        self.assertEqual(rows[0]["id"], "nudie-jeans-plick123")
+        self.assertEqual(rows[0]["brand"], "Nudie")
+        self.assertEqual(rows[0]["condition"], "Nytt skick")
+        item = main.normalize_plick_item(rows[0])
+        self.assertTrue(matches(item, {"keywords": ["nudie jeans"], "conditions": ["Ny med prislapp"]}))
+
     def test_plick_platform_can_be_selected_without_an_api_key(self):
         platforms, markets = main.requested_platforms({"markets": ["Plick", "Vinted Sverige"]})
         self.assertEqual(platforms, ["Plick", "Vinted"])
