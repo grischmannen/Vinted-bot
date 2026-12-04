@@ -84,6 +84,10 @@ class VintedDiscoveryTests(unittest.TestCase):
                                        "categories": ["Herr > Kläder > Jeans"],
                                        "conditions": ["Ny utan prislapp"]}))
 
+    def test_plick_hierarchical_category_uses_listing_text_when_api_omits_category(self):
+        item = {"platform": "Plick", "title": "Vintage jeans från Levi's", "category": ""}
+        self.assertTrue(matches(item, {"categories": ["Herr > Kläder > Jeans"]}))
+
     def test_plick_query_parses_standard_json_list(self):
         data = {"listings": [{"id": "plick-2", "title": "Nudie jeans", "price": 300,
                               "url": "https://plick.se/item/2", "brand": "Nudie Jeans"}]}
@@ -103,9 +107,19 @@ class VintedDiscoveryTests(unittest.TestCase):
         rows = main.plick_html_rows(html)
         self.assertEqual(rows[0]["id"], "nudie-jeans-plick123")
         self.assertEqual(rows[0]["brand"], "Nudie")
+        self.assertEqual(rows[0]["category"], "Jeans & Byxor")
         self.assertEqual(rows[0]["condition"], "Nytt skick")
         item = main.normalize_plick_item(rows[0])
         self.assertTrue(matches(item, {"keywords": ["nudie jeans"], "conditions": ["Ny med prislapp"]}))
+
+    def test_plick_category_mapping_uses_its_public_filter_id(self):
+        self.assertEqual(main.plick_category_ids({"categories": ["Herr > Kläder > Jeans"]}), ("6",))
+
+    def test_plick_queries_include_selected_brands_and_keywords_without_duplicates(self):
+        self.assertEqual(
+            main.plick_query_terms({"brands": ["Nudie", "Nudie Jeans", "Levis", "Levi's"], "keywords": ["jeans"]}),
+            ["Nudie", "Levis", "jeans"],
+        )
 
     def test_plick_platform_can_be_selected_without_an_api_key(self):
         platforms, markets = main.requested_platforms({"markets": ["Plick", "Vinted Sverige"]})

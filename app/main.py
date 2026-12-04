@@ -53,6 +53,21 @@ PLICK_REQUEST_LOCK = threading.Lock()
 PLICK_LAST_REQUEST_AT = 0.0
 PLICK_MIN_REQUEST_GAP = 2.0
 PLICK_PUBLIC_LISTINGS_URL = "https://plick.se/produkter"
+PLICK_QUERY_PAGE_LIMIT = 3
+PLICK_QUERY_TERM_LIMIT = 4
+PLICK_CATEGORY_SLUGS = {
+    "byxor":"Jeans & Byxor", "jackor":"Jackor", "vastar":"Västar", "trojor":"Tröjor & Koftor",
+    "huvtrojor":"Hoodies", "toppar":"Toppar", "t-shirts":"T-shirts", "blusar":"Blusar",
+    "skjortor":"Skjortor", "klanningar":"Klänningar", "kjolar":"Kjolar", "shorts":"Shorts",
+    "skor":"Skor", "sneakers":"Sneakers", "boots":"Boots", "stovlar":"Stövlar", "kangor":"Kängor",
+    "vaskor":"Väskor", "accessoarer":"Accessoarer", "underklader":"Underkläder", "badklader":"Badkläder",
+}
+PLICK_CATEGORY_IDS = {
+    "Jeans & byxor": ("6",), "Tröjor & hoodies": ("17","7"), "Skjortor & blusar": ("9","10"),
+    "T-shirts & toppar": ("14","15"), "Jackor & ytterkläder": ("4","209"), "Klänningar": ("5",),
+    "Kjolar": ("13",), "Shorts": ("12",), "Skor": ("11",), "Väskor": ("3",),
+    "Accessoarer": ("2",), "Underkläder": ("657",), "Badkläder": ("650",),
+}
 CATEGORY_GROUPS = [
     ("Tröjor & hoodies", ("tröja", "tröjor", "tjocktröja", "tjocktröjor", "hoodie", "hoodies", "sweatshirt", "sweatshirts", "sweater", "jumper", "kofta", "koftor", "stickat", "cardigan", "knitwear", "sweaters", "knits", "crewnecks", "pullovers")),
     ("Jeans & byxor", ("jeans", "denim", "byxa", "byxor", "trousers", "pants", "chinos", "leggings", "bottoms", "joggers")),
@@ -561,12 +576,13 @@ class PlickListingHTMLParser(HTMLParser):
             return
 
 
-def plick_html_get(query:str="",page:int=1) -> str:
+def plick_html_get(query:str="",page:int=1,category_ids:tuple[str,...]=()) -> str:
     """Fetch Plick's approved public listing page, with no account or API key."""
     global PLICK_LAST_REQUEST_AT
     page=max(1,int(page)); query=str(query or "").strip()
-    params={"page":str(page)}
-    if query:params["query"]=query
+    params=[("page",str(page))]
+    if query:params.append(("query",query))
+    params.extend(("category_id[]",category_id) for category_id in category_ids)
     endpoint=PLICK_PUBLIC_LISTINGS_URL+"?"+urlencode(params)
     with PLICK_REQUEST_LOCK:
         wait=PLICK_MIN_REQUEST_GAP-(time.monotonic()-PLICK_LAST_REQUEST_AT)
@@ -595,13 +611,14 @@ def plick_html_rows(html:str) -> list[dict[str,Any]]:
         url=str(row.get("url") or "")
         if not url or not row.get("alt"):continue
         slug=urlsplit(url).path.rstrip("/").split("/")[-1]
+        category_slug=urlsplit(url).path.strip("/").split("/",1)[0]
         title,separator,description=str(row["alt"]).partition(" - ")
         details=[part.strip() for part in str(row.get("details") or "").split("·",1)]
         price_match=re.search(r"([0-9][0-9\s.,]*)\s*SEK",str(row.get("price") or ""),re.I)
         rows.append({"id":slug,"title":title.strip(),"description":description.strip() if separator else "",
             "url":url,"image":row.get("image"),"brand":str(row.get("brand") or "").strip(),
             "size":details[0] if details else "","condition":details[1] if len(details)>1 else "",
-            "price":price_match.group(1).replace(" ","") if price_match else None})
+            "category":PLICK_CATEGORY_SLUGS.get(category_slug,""),"price":price_match.group(1).replace(" ","") if price_match else None})
     return rows
 
 
@@ -658,23 +675,50 @@ def plick_discovery_page(page:int=1) -> list[dict[str,Any]]:
     return [item for row in raw_rows if (item:=normalize_plick_item(row))]
 
 
+def plick_category_ids(filters:dict[str,Any]) -> tuple[str,...]:
+    ids=[]
+    for selected in filters.get("categories") or []:
+        ids.extend(PLICK_CATEGORY_IDS.get(category_name(str(selected)),()))
+    return tuple(dict.fromkeys(ids))
+
+
+def plick_query_terms(filters:dict[str,Any]) -> list[str]:
+    """Choose bounded, complementary Plick search terms.
+
+    A Plick text query only accepts one expression.  Search selected brands
+    separately from free-text keywords, otherwise a broad keyword such as
+    ``jeans`` would hide the shopper's selected brands entirely.
+    """
+    terms=[]
+    for values in (filters.get("brands") or [], filters.get("keywords") or []):
+        if isinstance(values,str): values=[part.strip() for part in values.replace(";",",").split(",")]
+        for value in values:
+            query=" ".join(str(value).split())
+            key=normalize_category(query)
+            if not key: continue
+            # "Nudie" covers "Nudie Jeans" and the same applies to apostrophe
+            # variants such as "Levis" / "Levi's".
+            if any(key in existing or existing in key for existing in (normalize_category(term) for term in terms)):
+                continue
+            terms.append(query)
+            if len(terms)>=PLICK_QUERY_TERM_LIMIT:return terms
+    return terms or [""]
+
+
 def plick_query_results(filters:dict[str,Any]) -> list[dict[str,Any]]:
-    raw=filters.get("keywords") or filters.get("brands") or []
-    if isinstance(raw,str):raw=[part.strip() for part in raw.replace(";",",").split(",") if part.strip()]
-    queries=[]
-    for value in raw:
-        query=" ".join(str(value).split())
-        if query and query.casefold() not in {entry.casefold() for entry in queries}:queries.append(query)
-        if len(queries)>=3:break
-    if not queries:queries=[""]
+    queries=plick_query_terms(filters)
     results=[];seen=set()
     for query in queries:
-        if plick_json_url():raw_rows=plick_rows(plick_json_get(query,1))
-        else:raw_rows=plick_html_rows(plick_html_get(query,1))
-        for row in raw_rows:
-            item=normalize_plick_item(row)
-            if item and item["source_id"] not in seen and matches(item,filters):
-                seen.add(item["source_id"]);results.append(item)
+        category_ids=plick_category_ids(filters)
+        for page in range(1,PLICK_QUERY_PAGE_LIMIT+1):
+            if plick_json_url():raw_rows=plick_rows(plick_json_get(query,page))
+            else:raw_rows=plick_html_rows(plick_html_get(query,page,category_ids))
+            if not raw_rows:break
+            for row in raw_rows:
+                item=normalize_plick_item(row)
+                if item and item["source_id"] not in seen and matches(item,filters):
+                    seen.add(item["source_id"]);results.append(item)
+            if len(raw_rows)<24:break
     return results
 
 
@@ -1218,7 +1262,10 @@ def matches(item: dict[str,Any], f:dict[str,Any]) -> bool:
             # silently making these selected filters match nothing.
             visible_text=" ".join(str(item.get(field) or "") for field in ("title","description","brand"))
             if k=="categories":
-                matched=any(category_matches(selected,visible_text) for selected in vals if " > " not in str(selected))
+                # Plick may not expose the same audience/category tree as Vinted.
+                # Its title and description are the best available category signal.
+                matched=any(category_matches(selected,visible_text) for selected in vals
+                    if item.get("platform")=="Plick" or " > " not in str(selected))
             elif k=="genders":
                 def gender_family(value):
                     normalized=normalize_category(value)
