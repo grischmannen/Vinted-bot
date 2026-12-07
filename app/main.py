@@ -22,7 +22,7 @@ from urllib.parse import parse_qs, quote, urlencode, urljoin, urlsplit, urlunspl
 import httpx
 import psycopg
 from cryptography.fernet import Fernet, InvalidToken
-from fastapi import Depends, FastAPI, HTTPException, Request, Response
+from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import HTMLResponse
 from starlette.middleware.gzip import GZipMiddleware
 from fastapi.staticfiles import StaticFiles
@@ -1635,7 +1635,7 @@ def delete_search(sid:int,user=Depends(require_user)):
     return {"ok":True}
 
 @app.post("/api/searches")
-async def create_search(payload:dict[str,Any],user=Depends(require_user)):
+async def create_search(payload:dict[str,Any],background_tasks:BackgroundTasks,user=Depends(require_user)):
     name=str(payload.get("name","Ny bevakning")).strip()[:80]
     if not name: raise HTTPException(400,"Namn krävs")
     with db() as c:
@@ -1652,13 +1652,13 @@ async def create_search(payload:dict[str,Any],user=Depends(require_user)):
     with db() as c:
         row=c.execute("INSERT INTO searches(user_id,name,filters,platforms,markets,sort,interval_seconds,email_notifications_enabled,created_at) VALUES(?,?,?,?,?,?,?,?,?) RETURNING id",(user["id"],name,json.dumps(payload.get("filters",{})),json.dumps(selected_platforms),json.dumps(markets),payload.get("sort","newest"),interval,int(bool(payload.get("email_notifications_enabled",True))),now())).fetchone()
     search_id=int(row["id"])
-    await asyncio.to_thread(seed_search_from_vinted_cache,search_id)
-    seeded=await asyncio.to_thread(hydrate_watch_from_vinted,search_id)
-    return {"id":search_id,"queued":True,"seeded":seeded}
+    background_tasks.add_task(seed_search_from_vinted_cache,search_id)
+    background_tasks.add_task(hydrate_watch_from_vinted,search_id)
+    return {"id":search_id,"queued":True,"seeded":0}
 
 
 @app.put("/api/searches/{sid}")
-async def edit_search(sid:int,payload:dict[str,Any],user=Depends(require_user)):
+async def edit_search(sid:int,payload:dict[str,Any],background_tasks:BackgroundTasks,user=Depends(require_user)):
     raw_name=payload.get("name","Ny bevakning")
     name=str(raw_name).strip()[:80]
     if not name: raise HTTPException(400,"Namn krävs")
@@ -1682,11 +1682,11 @@ async def edit_search(sid:int,payload:dict[str,Any],user=Depends(require_user)):
     if filters_changed:
         # Repopulate immediately from the shared catalogue after changing
         # filters; otherwise existing matches disappear until future listings arrive.
-        await asyncio.to_thread(seed_search_from_vinted_cache,sid)
-        seeded=await asyncio.to_thread(hydrate_watch_from_vinted,sid)
+        background_tasks.add_task(seed_search_from_vinted_cache,sid)
+        background_tasks.add_task(hydrate_watch_from_vinted,sid)
     else:
-        seeded=0
-    return {"id":sid,"updated":True,"queued":True,"results_reset":filters_changed,"seeded":seeded}
+        pass
+    return {"id":sid,"updated":True,"queued":True,"results_reset":filters_changed,"seeded":0}
 
 @app.get("/api/searches/{sid}/items")
 def search_items(sid:int, sort:str|None=None,limit:int=40,offset:int=0,since:str|None=None,user=Depends(require_user)):

@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="sv"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Market search</title><link rel="stylesheet" href="/static/style.css?v=shared-vinted-1"></head>
+<html lang="sv"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Market search</title><link rel="stylesheet" href="/static/style.css?v=loading-feedback-1"></head>
 <body>
 <main id="login-view" {% if current_user %}hidden{% endif %}><h1>Market search</h1><p>Logga in med din personliga kod.</p><form id="login-form" class="login-form" method="post" action="/api/auth/login"><label>Inloggningskod<input name="code" type="password" autocomplete="current-password" required autofocus></label><button class="primary">Logga in</button></form><p id="login-message" role="status"></p></main>
 <div id="app-shell" {% if not current_user %}hidden{% endif %}>
@@ -22,7 +22,7 @@
 <fieldset><legend>Om Vinted saknar ett filterfält</legend><p>Färg, material och vissa kategorier kan behöva matchas mot texten i annonsen när Vinteds delade flöde inte skickar ett separat fält.</p></fieldset>
 <label>Uppdateringsintervall<select name="interval_seconds"><option value="300" selected>5 minuter</option><option value="900">15 minuter</option><option value="3600">1 timme</option></select><small id="interval-note"></small></label>
 <label class="email-toggle"><span>Mejl för nya annonser</span><span><input type="checkbox" name="email_notifications_enabled" checked> Skicka mejl för den här bevakningen</span></label>
-<button class="primary">Spara bevakning</button></form></section>
+<button class="primary">Spara bevakning</button><p id="search-form-status" class="form-status" role="status" aria-live="polite" hidden></p></form></section>
 <section id="settings-panel" hidden><button id="settings-close">← Tillbaka</button><h2>Inställningar</h2><div class="settings-content"><h3>Din e-post</h3><p>Mejl skickas via tjänstens mejltjänst. Alla nya annonser från dina bevakningar samlas i ett mejl, högst ett per kortaste bevakningsintervall. Ange adressen du vill få aviseringar till.</p><form id="email-form"><label>Mottagaradress<input name="recipient" type="email" autocomplete="email"></label><button class="primary">Spara e-postadress</button></form><button id="send-test-email" type="button">Skicka testmejl</button><p id="email-message" role="status"></p></div></section>
 </main>
 <div id="tutorial-dialog" class="tutorial-overlay" role="dialog" aria-modal="true" aria-labelledby="tutorial-title" hidden><div class="tutorial-content"><button id="tutorial-close" type="button" aria-label="Stäng">×</button><h2 id="tutorial-title">Kom igång</h2><h3>1. Lägg in din mejl</h3><p>Öppna ⚙️ <b>Inställningar</b>, skriv adressen du vill få aviseringar till och tryck <b>Spara e-postadress</b>.</p><h3>2. Skapa en bevakning</h3><p>Tryck <b>Lägg till fler</b>, välj ett namn, sökord och marknader. Lägg till de filter du vill använda, välj uppdateringsintervall och tryck <b>Spara bevakning</b>.</p><p class="tutorial-note">Nya bevakningar hämtar först in befintliga annonser utan att mejla ut dem. Mejlaviseringar gäller nya annonser som hittas efteråt.</p><button id="tutorial-done" class="primary" type="button">Klart</button></div></div>
@@ -35,4 +35,5 @@
 </main>
 {% endif %}
 </div>
-<script src="/static/app.js?v=category-audience-3"></script></body></html>
+<div id="loading-overlay" class="loading-overlay" role="status" aria-live="polite" aria-label="Laddar" hidden><div class="loading-indicator"><span class="loading-spinner" aria-hidden="true"></span><span>Hämtar…</span></div></div>
+<script src="/static/app.js?v=loading-feedback-1"></script></body></html>

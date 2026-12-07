@@ -1,3 +1,4 @@
+import asyncio
 import json
 import os
 import sqlite3
@@ -7,6 +8,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 from unittest.mock import patch
 from cryptography.fernet import Fernet
+from fastapi import BackgroundTasks
 
 from app import main
 from app.main import matches
@@ -192,6 +194,28 @@ class VintedDiscoveryTests(unittest.TestCase):
             rows=main.vinted_query_results({"keywords":["jeans"]})
         self.assertEqual(len(rows),480)
         self.assertEqual(page_calls,[("jeans",page) for page in range(1,6)])
+
+    def test_create_watch_queues_catalog_hydration_in_background(self):
+        old_path,old_postgres=main.DB_PATH,main.USE_POSTGRES
+        old_env={key:os.environ.get(key) for key in ("BOOTSTRAP_ADMIN_CODE","APP_ENCRYPTION_KEY")}
+        with tempfile.TemporaryDirectory() as temp_dir:
+            main.DB_PATH=str(Path(temp_dir)/"background-create.db")
+            main.USE_POSTGRES=False
+            os.environ["BOOTSTRAP_ADMIN_CODE"]="test-admin"
+            os.environ["APP_ENCRYPTION_KEY"]=Fernet.generate_key().decode()
+            try:
+                main.init_db()
+                with main.db() as connection:
+                    user=dict(connection.execute("SELECT * FROM app_users WHERE is_admin=1").fetchone())
+                tasks=BackgroundTasks()
+                response=asyncio.run(main.create_search({"name":"Jeans","markets":["Vinted Sverige"],"filters":{"keywords":["jeans"]}},tasks,user))
+                self.assertTrue(response["queued"])
+                self.assertEqual([task.func for task in tasks.tasks],[main.seed_search_from_vinted_cache,main.hydrate_watch_from_vinted])
+            finally:
+                main.DB_PATH,main.USE_POSTGRES=old_path,old_postgres
+                for key,value in old_env.items():
+                    if value is None:os.environ.pop(key,None)
+                    else:os.environ[key]=value
 
     def test_new_watch_is_hydrated_from_the_direct_vinted_query(self):
         old_path, old_postgres = main.DB_PATH, main.USE_POSTGRES
