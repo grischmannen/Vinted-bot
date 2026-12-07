@@ -93,12 +93,25 @@ CATEGORY_GROUPS = [
 TEXT_FILTER_ALIASES = {
     "svart": ("black",), "vit": ("white",), "gra": ("gray", "grey"),
     "bla": ("blue",), "marinbla": ("navy", "navy blue"), "brun": ("brown",),
-    "grön": ("green",), "röd": ("red",), "rosa": ("pink",), "lila": ("purple",),
-    "gul": ("yellow",), "flerfärgad": ("multicolor", "multicolour", "colorful", "colourful"),
+    "gron": ("green",), "rod": ("red",), "rosa": ("pink",), "lila": ("purple",),
+    "gul": ("yellow",), "flerfargad": ("multicolor", "multicolour", "colorful", "colourful"),
     "bomull": ("cotton",), "ull": ("wool",), "lin": ("linen",),
     "skinn": ("leather",), "mocka": ("suede",), "silke": ("silk",),
     "viskos": ("viscose",), "akryl": ("acrylic",),
 }
+
+
+def filter_text_terms(value:Any)->set[str]:
+    """Return normalized names and localized aliases for a filter value."""
+    normalized=normalize_category(value)
+    terms={normalized} if normalized else set()
+    for canonical,aliases in TEXT_FILTER_ALIASES.items():
+        group={normalize_category(canonical),*(normalize_category(alias) for alias in aliases)}
+        if normalized in group:
+            terms.update(group)
+    return terms
+
+
 GENERAL_DEFAULTS = {"theme": "dark", "default_interval_seconds": 300}
 
 
@@ -1259,6 +1272,12 @@ def matches(item: dict[str,Any], f:dict[str,Any]) -> bool:
             requested={gender_family(value) for value in vals}
             requested.discard(None)
             matched=bool(native_families & requested)
+        elif k in {"colors","materials"}:
+            field="color" if k=="colors" else "material"
+            native_values=values(item.get(field))
+            matched=any(term in normalize_category(native)
+                for value in vals for term in filter_text_terms(value)
+                for native in native_values if term)
         else:
             native_values=values(item.get({"keywords":"title","colors":"color","materials":"material","special_categories":"special_categories"}.get(k,k)))
             if k=="keywords":
@@ -1288,6 +1307,12 @@ def matches(item: dict[str,Any], f:dict[str,Any]) -> bool:
                 visible_families={gender_family(part) for part in re.split(r"[^\w]+",visible_text,flags=re.UNICODE)}
                 visible_families.discard(None)
                 matched=bool(visible_families & {gender_family(value) for value in vals})
+            elif k in {"colors","materials"}:
+                # Only infer from title/description when the source omitted
+                # that attribute. A labeled conflicting color must remain out.
+                if not native_values:
+                    matched=any(term in normalize_category(visible_text)
+                        for value in vals for term in filter_text_terms(value) if term)
             else:
                 terms=[term for value in vals for term in (str(value),*TEXT_FILTER_ALIASES.get(normalize_category(value),()))]
                 matched=any(norm(term) in norm(visible_text) for term in terms)

@@ -78,6 +78,19 @@ class VintedDiscoveryTests(unittest.TestCase):
         self.assertTrue(matches({"platform":"Vinted","size":"W 30 L 32"},{"sizes":["W30"]}))
         self.assertFalse(matches({"platform":"Vinted","size":"30"},{"sizes":["W29"]}))
 
+    def test_swedish_colors_match_english_source_labels_on_both_platforms(self):
+        for platform in ("Vinted","Plick"):
+            with self.subTest(platform=platform):
+                self.assertTrue(matches({"platform":platform,"color":"Black"},{"colors":["Svart"]}))
+                self.assertFalse(matches({"platform":platform,"color":"Red","title":"Black jeans"},{"colors":["Svart"]}))
+                self.assertTrue(matches({"platform":platform,"color":"Green"},{"colors":["Grön"]}))
+                self.assertTrue(matches({"platform":platform,"color":"Red"},{"colors":["Röd"]}))
+
+    def test_color_text_fallback_only_applies_when_source_omits_color(self):
+        self.assertTrue(matches({"platform":"Plick","title":"Black jeans","color":""},{"colors":["Svart"]}))
+        self.assertFalse(matches({"platform":"Plick","title":"Black jeans","color":"Red"},{"colors":["Svart"]}))
+        self.assertFalse(matches({"platform":"Vinted","title":"Red jeans","color":""},{"colors":["Svart"]}))
+
     def test_plick_json_normalizes_and_maps_shared_filters(self):
         item = main.normalize_plick_item({
             "id": "plick-1", "name": "Levi's 501", "price": {"amount": "450"},
