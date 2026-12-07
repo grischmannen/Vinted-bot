@@ -1110,9 +1110,10 @@ def seed_search_from_vinted_cache(search_id:int):
     with db() as c:
         search=c.execute("SELECT filters,platforms FROM searches WHERE id=?",(search_id,)).fetchone()
         rows=[]
-        if search and "Vinted" in json.loads(search["platforms"]):
+        platforms=json.loads(search["platforms"] or "[]") if search else []
+        if "Vinted" in platforms:
             rows.extend(c.execute("SELECT payload FROM vinted_catalog_items ORDER BY first_seen DESC LIMIT 2000").fetchall())
-        if search and "Plick" in json.loads(search["platforms"]):
+        if "Plick" in platforms:
             rows.extend(c.execute("SELECT payload FROM plick_catalog_items ORDER BY first_seen DESC LIMIT 2000").fetchall())
     if not search:return
     filters=json.loads(search["filters"])
@@ -1121,7 +1122,7 @@ def seed_search_from_vinted_cache(search_id:int):
         try:item=json.loads(row[0])
         except (TypeError,ValueError):continue
         if matches(item,filters):matches_found.append(item)
-    record_items(search_id,matches_found,queue_email=False,expected_filters=filters,expected_platforms=["Vinted"])
+    record_items(search_id,matches_found,queue_email=False,expected_filters=filters,expected_platforms=platforms)
 
 
 def share_vinted_query_results(items:list[dict[str,Any]]):
@@ -1215,8 +1216,13 @@ def matches(item: dict[str,Any], f:dict[str,Any]) -> bool:
             searchable_brand=brand_norm(f"{item.get('brand') or ''} {item.get('title') or ''}")
             matched=any(brand_norm(value) in searchable_brand for value in vals if brand_norm(value))
         elif k=="sizes":
-            listed=brand_norm(item.get("size"))
-            matched=any(brand_norm(v) in listed or (brand_norm(v).startswith("eu") and listed==brand_norm(v)[2:]) for v in vals)
+            raw_size=str(item.get("size") or "")
+            listed=brand_norm(raw_size)
+            numeric_sizes=set(re.findall(r"(?<!\d)\d{1,2}(?!\d)",raw_size))
+            matched=any(brand_norm(v) in listed
+                or (brand_norm(v).startswith("eu") and listed==brand_norm(v)[2:])
+                or (brand_norm(v).startswith("w") and brand_norm(v)[1:].isdigit() and brand_norm(v)[1:] in numeric_sizes)
+                for v in vals)
         elif k=="conditions":
             item_condition=normalize_category(item.get("condition"))
             equivalents={"bra":{"bra","gottskick","braskick"},"gottskick":{"bra","gottskick","braskick"},"braskick":{"bra","gottskick","braskick"},"mycketbra":{"mycketbra","verygood","mycketbraskick"},"verygood":{"mycketbra","verygood","mycketbraskick"},"mycketbraskick":{"mycketbra","verygood","mycketbraskick"},"nymedprislapp":{"nymedprislapp","nyutanprislapp","nyutanlappar","newwithouttags","ny","nyttskick"},"nyutanprislapp":{"nymedprislapp","nyutanprislapp","nyutanlappar","newwithouttags","ny","nyttskick"},"nyutanlappar":{"nymedprislapp","nyutanprislapp","nyutanlappar","newwithouttags","ny","nyttskick"},"newwithouttags":{"nymedprislapp","nyutanprislapp","nyutanlappar","newwithouttags","ny","nyttskick"},"ny":{"nymedprislapp","nyutanprislapp","nyutanlappar","newwithouttags","ny","nyttskick"},"nyttskick":{"nymedprislapp","nyutanprislapp","nyutanlappar","newwithouttags","ny","nyttskick"}}

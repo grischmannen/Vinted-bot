@@ -73,6 +73,11 @@ class VintedDiscoveryTests(unittest.TestCase):
         self.assertTrue(matches(nudie_item, {"keywords": ["jeans"], "brands": brands}))
         self.assertTrue(matches(levis_item, {"keywords": ["jeans"], "brands": brands}))
 
+    def test_vinted_numeric_jeans_size_matches_w_prefixed_filter(self):
+        self.assertTrue(matches({"platform":"Vinted","size":"29"},{"sizes":["W29"]}))
+        self.assertTrue(matches({"platform":"Vinted","size":"W 30 L 32"},{"sizes":["W30"]}))
+        self.assertFalse(matches({"platform":"Vinted","size":"30"},{"sizes":["W29"]}))
+
     def test_plick_json_normalizes_and_maps_shared_filters(self):
         item = main.normalize_plick_item({
             "id": "plick-1", "name": "Levi's 501", "price": {"amount": "450"},
@@ -211,6 +216,36 @@ class VintedDiscoveryTests(unittest.TestCase):
                 response=asyncio.run(main.create_search({"name":"Jeans","markets":["Vinted Sverige"],"filters":{"keywords":["jeans"]}},tasks,user))
                 self.assertTrue(response["queued"])
                 self.assertEqual([task.func for task in tasks.tasks],[main.seed_search_from_vinted_cache,main.hydrate_watch_from_vinted])
+            finally:
+                main.DB_PATH,main.USE_POSTGRES=old_path,old_postgres
+                for key,value in old_env.items():
+                    if value is None:os.environ.pop(key,None)
+                    else:os.environ[key]=value
+
+    def test_cache_seed_keeps_vinted_rows_for_mixed_market_watch(self):
+        old_path,old_postgres=main.DB_PATH,main.USE_POSTGRES
+        old_env={key:os.environ.get(key) for key in ("BOOTSTRAP_ADMIN_CODE","APP_ENCRYPTION_KEY")}
+        with tempfile.TemporaryDirectory() as temp_dir:
+            main.DB_PATH=str(Path(temp_dir)/"mixed-watch.db")
+            main.USE_POSTGRES=False
+            os.environ["BOOTSTRAP_ADMIN_CODE"]="test-admin"
+            os.environ["APP_ENCRYPTION_KEY"]=Fernet.generate_key().decode()
+            try:
+                main.init_db()
+                item={"platform":"Vinted","source_id":"vinted-29","title":"Nudie jeans","brand":"Nudie","size":"29","price":250,"currency":"SEK","url":"https://www.vinted.se/items/vinted-29"}
+                plick_item={"platform":"Plick","source_id":"plick-29","title":"Nudie jeans","brand":"Nudie","size":"W29","price":300,"currency":"SEK","url":"https://plick.se/item/plick-29"}
+                with main.db() as connection:
+                    user=connection.execute("SELECT id FROM app_users WHERE is_admin=1").fetchone()["id"]
+                    connection.execute("INSERT INTO searches(user_id,name,filters,platforms,markets,sort,interval_seconds,email_notifications_enabled,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+                        (user,"Nudie",json.dumps({"sizes":["W29"]}), '["Vinted","Plick"]','["Vinted Sverige","Plick"]',"newest",300,0,main.now()))
+                    search_id=connection.execute("SELECT id FROM searches ORDER BY id DESC").fetchone()["id"]
+                    connection.execute("INSERT INTO vinted_catalog_items(source_id,payload,first_seen,last_seen) VALUES(?,?,?,?)",
+                        (item["source_id"],json.dumps(item),main.now(),main.now()))
+                    connection.execute("INSERT INTO plick_catalog_items(source_id,payload,first_seen,last_seen) VALUES(?,?,?,?)",
+                        (plick_item["source_id"],json.dumps(plick_item),main.now(),main.now()))
+                main.seed_search_from_vinted_cache(search_id)
+                sorted_result=main.search_items(search_id,sort="cheapest",user={"id":user})
+                self.assertEqual([row["platform"] for row in sorted_result["items"]],["Vinted","Plick"])
             finally:
                 main.DB_PATH,main.USE_POSTGRES=old_path,old_postgres
                 for key,value in old_env.items():
