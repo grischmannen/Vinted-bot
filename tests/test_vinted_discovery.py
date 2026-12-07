@@ -182,6 +182,17 @@ class VintedDiscoveryTests(unittest.TestCase):
                     if value is None: os.environ.pop(key, None)
                     else: os.environ[key] = value
 
+    def test_vinted_direct_search_reads_five_pages_per_keyword(self):
+        page_calls=[]
+        def fake_page(query,page,*args):
+            page_calls.append((query,page))
+            return [{"platform":"Vinted","source_id":f"{page}-{index}","title":"jeans"}
+                    for index in range(96)]
+        with patch.object(main,"vinted_query_page",side_effect=fake_page):
+            rows=main.vinted_query_results({"keywords":["jeans"]})
+        self.assertEqual(len(rows),480)
+        self.assertEqual(page_calls,[("jeans",page) for page in range(1,6)])
+
     def test_new_watch_is_hydrated_from_the_direct_vinted_query(self):
         old_path, old_postgres = main.DB_PATH, main.USE_POSTGRES
         old_env = {key: os.environ.get(key) for key in ("BOOTSTRAP_ADMIN_CODE", "APP_ENCRYPTION_KEY")}

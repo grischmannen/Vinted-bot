@@ -11,6 +11,8 @@ Självhostad Vinted-bevakning med FastAPI, PostgreSQL och Docker. Den gemensamma
 
 Vinted-insamlingen kör query-free sidvis discovery enligt Vintracks öppna worker. Det gemensamma flödet hämtas högst en gång per fem minuter, annons-ID:n dedupliceras och nya objekt matchas lokalt mot alla aktiva bevakningar. Sökord följer Vintracks modell: alla ord i en fras måste finnas i titel/märke och kommatecken skiljer alternativ. Vid HTTP 403/429 stannar insamlingen och väntar minst ett intervall innan nytt försök. Katalogflödet är begränsat och är ingen fullständig historisk dump av alla Vinted-annonser.
 
+En direktsökning på Vinted hämtar upp till fem sidor per sökfras (96 annonser per sida) och begränsar det visade resultatet till 500 annonser totalt. Bevakningar fylls först med direktsökning och följs sedan via det gemensamma nya-annonsflödet.
+
 Vinted V1 använder katalogen på `vinted.se`. Landinformation följer vad Vinted faktiskt returnerar för den katalogen. Ytterligare marknader byggs in stegvis i samma insamlingskärna.
 
 ## E-post

@@ -43,6 +43,7 @@ VINTED_DISCOVERY_INTERVAL = 300
 VINTED_DISCOVERY_LOCK = threading.Lock()
 VINTED_DISCOVERY_BACKOFF_UNTIL = 0.0
 VINTED_DISCOVERY_PAGE_LIMIT = 12
+VINTED_QUERY_PAGE_LIMIT = 5
 VINTED_REQUEST_LOCK = threading.Lock()
 VINTED_LAST_REQUEST_AT = 0.0
 VINTED_MIN_REQUEST_GAP = 1.5
@@ -971,7 +972,7 @@ def vinted_query_results(filters:dict[str,Any])->list[dict[str,Any]]:
         if requested_gender:applied_filters.append("genders")
         if categories and not inferred_jeans:applied_filters.append("categories")
     for query in queries:
-        for page in range(1,4 if has_keywords else 2):
+        for page in range(1,VINTED_QUERY_PAGE_LIMIT+1 if has_keywords else 2):
             rows=vinted_query_page(query,page,brand_ids,catalog_ids,applied_filters)
             if not rows:break
             for item in rows:
