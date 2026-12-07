@@ -1009,7 +1009,9 @@ def poll_vinted_discovery(force:bool=False)->int:
             known={str(row[0]) for row in c.execute("SELECT source_id FROM vinted_catalog_items").fetchall()}
         total_new=0
         overlap=False
-        pages=1 if initialized else min(3,VINTED_DISCOVERY_PAGE_LIMIT)
+        # Use only the newest page even for the initial baseline; historical
+        # pages should not appear as fresh inventory or trigger notifications.
+        pages=1
         for page in range(1,VINTED_DISCOVERY_PAGE_LIMIT+1 if initialized else pages+1):
             rows=vinted_discovery_page(page)
             if not rows: break
@@ -1028,7 +1030,8 @@ def poll_vinted_discovery(force:bool=False)->int:
                 for search in searches:
                     filters=json.loads(search["filters"])
                     if matches(item,filters):
-                        record_items(search["id"],[item],queue_email=initialized,expected_filters=filters,expected_platforms=["Vinted"])
+                        record_items(search["id"],[item],queue_email=initialized,expected_filters=filters,
+                                     expected_platforms=json.loads(search["platforms"] or "[]"))
             if page_overlap:
                 overlap=True
                 break
@@ -1052,14 +1055,15 @@ def poll_vinted_discovery(force:bool=False)->int:
 
 
 def poll_plick_discovery(force:bool=False)->int:
-    """Fetch the approved Plick JSON feed once and fan new listings out to watches."""
+    """Fetch Plick's configured JSON feed or newest public listing page."""
     global PLICK_DISCOVERY_BACKOFF_UNTIL
-    if not plick_json_url():return 0
     if not PLICK_DISCOVERY_LOCK.acquire(blocking=False):return 0
     try:
         current_epoch=time.time()
         if current_epoch<PLICK_DISCOVERY_BACKOFF_UNTIL:return 0
         with db() as c:
+            state=c.execute("SELECT value FROM plick_discovery_state WHERE key='initialized'").fetchone()
+            initialized=bool(state and state[0]=="1")
             last_attempt=c.execute("SELECT value FROM plick_discovery_state WHERE key='last_attempt_epoch'").fetchone()
             if not force and last_attempt and current_epoch-float(last_attempt[0])<PLICK_DISCOVERY_INTERVAL:return 0
             c.execute("INSERT INTO plick_discovery_state(key,value) VALUES('last_attempt_epoch',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",(str(current_epoch),))
@@ -1076,8 +1080,9 @@ def poll_plick_discovery(force:bool=False)->int:
             for search in searches:
                 if "Plick" not in json.loads(search["platforms"]):continue
                 filters=json.loads(search["filters"] or "{}")
-                if matches(item,filters):record_items(search["id"],[item],queue_email=True,expected_filters=filters,expected_platforms=json.loads(search["platforms"]))
+                if matches(item,filters):record_items(search["id"],[item],queue_email=initialized,expected_filters=filters,expected_platforms=json.loads(search["platforms"]))
         with db() as c:
+            c.execute("INSERT INTO plick_discovery_state(key,value) VALUES('initialized','1') ON CONFLICT(key) DO UPDATE SET value='1'")
             c.execute("DELETE FROM plick_catalog_items WHERE first_seen<?",((datetime.now(timezone.utc)-timedelta(days=14)).isoformat(),))
             c.execute("INSERT INTO plick_discovery_state(key,value) VALUES('last_success',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",(now(),))
         PLICK_DISCOVERY_BACKOFF_UNTIL=0

@@ -252,6 +252,94 @@ class VintedDiscoveryTests(unittest.TestCase):
                     if value is None:os.environ.pop(key,None)
                     else:os.environ[key]=value
 
+    def test_vinted_discovery_emails_only_new_items_for_mixed_market_watch(self):
+        old_path,old_postgres=main.DB_PATH,main.USE_POSTGRES
+        old_backoff=main.VINTED_DISCOVERY_BACKOFF_UNTIL
+        old_env={key:os.environ.get(key) for key in ("BOOTSTRAP_ADMIN_CODE","APP_ENCRYPTION_KEY")}
+        with tempfile.TemporaryDirectory() as temp_dir:
+            main.DB_PATH=str(Path(temp_dir)/"vinted-email.db")
+            main.USE_POSTGRES=False
+            main.VINTED_DISCOVERY_BACKOFF_UNTIL=0
+            os.environ["BOOTSTRAP_ADMIN_CODE"]="test-admin"
+            os.environ["APP_ENCRYPTION_KEY"]=Fernet.generate_key().decode()
+            try:
+                main.init_db()
+                with main.db() as connection:
+                    user=connection.execute("SELECT id FROM app_users WHERE is_admin=1").fetchone()["id"]
+                    connection.execute("UPDATE app_users SET email='alerts@example.com' WHERE id=?",(user,))
+                    connection.execute("INSERT INTO searches(user_id,name,filters,platforms,markets,sort,interval_seconds,email_notifications_enabled,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+                        (user,"Jeans",json.dumps({"keywords":["jeans"]}), '["Vinted","Plick"]','["Vinted Sverige","Plick"]',"newest",300,1,main.now()))
+                older={"platform":"Vinted","source_id":"old-vinted","title":"Vintage jeans","price":200,"url":"https://www.vinted.se/items/old-vinted"}
+                newest={"platform":"Vinted","source_id":"new-vinted","title":"New jeans","price":250,"url":"https://www.vinted.se/items/new-vinted"}
+                with patch.object(main,"vinted_discovery_page",return_value=[older]) as page:
+                    self.assertEqual(main.poll_vinted_discovery(force=True),1)
+                    page.assert_called_once_with(1)
+                with main.db() as connection:
+                    self.assertEqual(connection.execute("SELECT COUNT(*) FROM email_outbox").fetchone()[0],0)
+                    connection.execute("UPDATE vinted_discovery_state SET value='0' WHERE key='last_attempt_epoch'")
+                with patch.object(main,"vinted_discovery_page",return_value=[newest]):
+                    self.assertEqual(main.poll_vinted_discovery(force=True),1)
+                with patch.object(main,"send_email") as send:
+                    main.dispatch_due_email_digests()
+                    send.assert_called_once()
+                    self.assertEqual(send.call_args.args[0],"alerts@example.com")
+                    self.assertIn("New jeans",send.call_args.args[2])
+                with main.db() as connection:
+                    self.assertEqual(connection.execute("SELECT COUNT(*) FROM email_outbox WHERE sent_at IS NOT NULL").fetchone()[0],1)
+                    connection.execute("UPDATE vinted_discovery_state SET value='0' WHERE key='last_attempt_epoch'")
+                with patch.object(main,"vinted_discovery_page",return_value=[newest]):
+                    self.assertEqual(main.poll_vinted_discovery(force=True),0)
+                with patch.object(main,"send_email") as send:
+                    main.dispatch_due_email_digests()
+                    send.assert_not_called()
+            finally:
+                main.DB_PATH,main.USE_POSTGRES=old_path,old_postgres
+                main.VINTED_DISCOVERY_BACKOFF_UNTIL=old_backoff
+                for key,value in old_env.items():
+                    if value is None:os.environ.pop(key,None)
+                    else:os.environ[key]=value
+
+    def test_plick_first_poll_baselines_latest_page_without_email(self):
+        old_path,old_postgres=main.DB_PATH,main.USE_POSTGRES
+        old_backoff=main.PLICK_DISCOVERY_BACKOFF_UNTIL
+        old_env={key:os.environ.get(key) for key in ("BOOTSTRAP_ADMIN_CODE","APP_ENCRYPTION_KEY")}
+        with tempfile.TemporaryDirectory() as temp_dir:
+            main.DB_PATH=str(Path(temp_dir)/"plick-baseline.db")
+            main.USE_POSTGRES=False
+            main.PLICK_DISCOVERY_BACKOFF_UNTIL=0
+            os.environ["BOOTSTRAP_ADMIN_CODE"]="test-admin"
+            os.environ["APP_ENCRYPTION_KEY"]=Fernet.generate_key().decode()
+            try:
+                main.init_db()
+                with main.db() as connection:
+                    user=connection.execute("SELECT id FROM app_users WHERE is_admin=1").fetchone()["id"]
+                    connection.execute("UPDATE app_users SET email='alerts@example.com' WHERE id=?",(user,))
+                    connection.execute("INSERT INTO searches(user_id,name,filters,platforms,markets,sort,interval_seconds,email_notifications_enabled,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+                        (user,"Jeans",json.dumps({"keywords":["jeans"]}), '["Vinted","Plick"]','["Vinted Sverige","Plick"]',"newest",300,1,main.now()))
+                listing={"platform":"Plick","source_id":"old-plick","title":"Vintage jeans","price":200,"url":"https://plick.se/item/old-plick"}
+                with patch.object(main,"plick_json_url",return_value=""),patch.object(main,"plick_discovery_page",return_value=[listing]):
+                    self.assertEqual(main.poll_plick_discovery(force=True),1)
+                with main.db() as connection:
+                    self.assertEqual(connection.execute("SELECT COUNT(*) FROM plick_catalog_items").fetchone()[0],1)
+                    self.assertEqual(connection.execute("SELECT COUNT(*) FROM items").fetchone()[0],1)
+                    self.assertEqual(connection.execute("SELECT COUNT(*) FROM email_outbox").fetchone()[0],0)
+                    self.assertEqual(connection.execute("SELECT value FROM plick_discovery_state WHERE key='initialized'").fetchone()[0],"1")
+                    connection.execute("UPDATE plick_discovery_state SET value='0' WHERE key='last_attempt_epoch'")
+                new_listing={"platform":"Plick","source_id":"new-plick","title":"New jeans","price":250,"url":"https://plick.se/item/new-plick"}
+                with patch.object(main,"plick_json_url",return_value=""),patch.object(main,"plick_discovery_page",return_value=[new_listing]):
+                    self.assertEqual(main.poll_plick_discovery(force=True),1)
+                with patch.object(main,"send_email") as send:
+                    main.dispatch_due_email_digests()
+                    send.assert_called_once()
+                    self.assertEqual(send.call_args.args[0],"alerts@example.com")
+                    self.assertIn("New jeans",send.call_args.args[2])
+            finally:
+                main.DB_PATH,main.USE_POSTGRES=old_path,old_postgres
+                main.PLICK_DISCOVERY_BACKOFF_UNTIL=old_backoff
+                for key,value in old_env.items():
+                    if value is None:os.environ.pop(key,None)
+                    else:os.environ[key]=value
+
     def test_new_watch_is_hydrated_from_the_direct_vinted_query(self):
         old_path, old_postgres = main.DB_PATH, main.USE_POSTGRES
         old_env = {key: os.environ.get(key) for key in ("BOOTSTRAP_ADMIN_CODE", "APP_ENCRYPTION_KEY")}
