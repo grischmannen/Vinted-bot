@@ -669,14 +669,17 @@ def normalize_plick_item(row:dict[str,Any]) -> dict[str,Any] | None:
     if not url and slug:url="https://plick.se/annons/"+slug
     if not url:url="https://plick.se/"
     category=plick_value(row.get("category") or row.get("category_name") or row.get("category_path"))
+    color=plick_value(row.get("color") or row.get("color_name"))
+    if color.isdigit():color=""
+    material=plick_value(row.get("material") or row.get("material_name"))
+    if material.isdigit():material=""
     return {"platform":"Plick","source_id":source_id,"title":title,
             "description":str(row.get("description") or row.get("text") or ""),"price":price,
             "currency":str(row.get("currency") or "SEK"),"image":str(photo or "") or None,"url":url,
             "brand":plick_value(row.get("brand") or row.get("brand_name")) or None,
             "size":plick_value(row.get("size") or row.get("size_name")) or None,
             "condition":plick_value(row.get("condition") or row.get("condition_name") or row.get("status")) or None,
-            "category":category,"color":plick_value(row.get("color") or row.get("color_name")),
-            "material":plick_value(row.get("material") or row.get("material_name")),
+            "category":category,"color":color,"material":material,
             "status":"sold" if str(row.get("status") or "").casefold() in {"sold","sold_out","inactive","removed"} else "unknown"}
 
 

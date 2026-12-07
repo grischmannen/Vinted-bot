@@ -47,6 +47,10 @@ class VintedDiscoveryTests(unittest.TestCase):
         self.assertEqual(item["material"], "Leather")
         self.assertEqual(item["category"], "Shoes")
 
+    def test_vinted_page_normalizes_nested_color_object(self):
+        rows=parse_page({"items":[{"id":912,"title":"Black jeans","color1":{"id":4,"title":"Black"}}]})
+        self.assertEqual(rows[0]["color"],"Black")
+
     def test_category_filters_keep_official_audience_and_path(self):
         selected = "Herr > Kläder > Jeans"
         self.assertTrue(matches({"title": "Nudie jeans", "category": selected}, {"categories": [selected]}))
@@ -103,6 +107,11 @@ class VintedDiscoveryTests(unittest.TestCase):
         self.assertTrue(matches(item, {"keywords": ["501"], "brands": ["Levis"],
                                        "categories": ["Herr > Kläder > Jeans"],
                                        "conditions": ["Ny utan prislapp"]}))
+
+    def test_numeric_plick_color_id_uses_visible_text_fallback(self):
+        item=main.normalize_plick_item({"id":"plick-color-id","title":"Svart vintage jeans","color":7})
+        self.assertEqual(item["color"],"")
+        self.assertTrue(matches(item,{"colors":["Svart"]}))
 
     def test_plick_hierarchical_category_uses_listing_text_when_api_omits_category(self):
         item = {"platform": "Plick", "title": "Vintage jeans från Levi's", "category": ""}

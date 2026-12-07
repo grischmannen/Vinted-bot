@@ -25,6 +25,14 @@ def _attribute_labels(value: Any, labels: dict[str, str]) -> str:
     for entry in values:
         if entry is None:
             continue
+        if isinstance(entry, dict):
+            title = entry.get("title") or entry.get("name") or entry.get("value")
+            if title:
+                result.append(str(title))
+                continue
+            entry = entry.get("id")
+            if entry is None:
+                continue
         key = str(entry)
         label = labels.get(key)
         if label:
@@ -73,6 +81,10 @@ def normalize_item(
     country = user.get("country_title") or user.get("country") or user.get("location") or ""
     color = row.get("color_title") or row.get("color1_title") or row.get("color") or row.get("color1") or ""
     material = row.get("material_title") or row.get("material") or row.get("material_ids") or ""
+    if isinstance(color, dict):
+        color = color.get("title") or color.get("name") or color.get("value") or color.get("id") or ""
+    if isinstance(material, dict):
+        material = material.get("title") or material.get("name") or material.get("value") or material.get("id") or ""
     if not isinstance(color, str) or color.isdigit() or isinstance(color, list):
         color = _attribute_labels(color, filter_labels.get("color", {}))
     if not isinstance(material, str) or material.isdigit() or isinstance(material, list):
