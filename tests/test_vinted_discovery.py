@@ -56,6 +56,8 @@ class VintedDiscoveryTests(unittest.TestCase):
         self.assertTrue(matches({"title": "Nudie jeans", "category": selected}, {"categories": [selected]}))
         self.assertFalse(matches({"title": "Byxor", "category": "Herr > Kläder > Byxor"}, {"categories": [selected]}))
         self.assertFalse(matches({"title": "Damjeans", "category": "Dam > Kläder > Jeans"}, {"categories": [selected]}))
+        self.assertFalse(matches({"title": "Dam jeans", "category": "Dam jeans"}, {"categories": [selected]}))
+        self.assertTrue(matches({"title": "Herr jeans", "category": "Herr jeans"}, {"categories": [selected]}))
 
     def test_official_catalog_path_overrides_short_catalog_title(self):
         rows = parse_page({"items": [{
@@ -94,6 +96,12 @@ class VintedDiscoveryTests(unittest.TestCase):
         self.assertTrue(matches({"platform":"Plick","title":"Black jeans","color":""},{"colors":["Svart"]}))
         self.assertFalse(matches({"platform":"Plick","title":"Black jeans","color":"Red"},{"colors":["Svart"]}))
         self.assertFalse(matches({"platform":"Vinted","title":"Red jeans","color":""},{"colors":["Svart"]}))
+
+    def test_color_and_material_match_whole_words_and_phrases(self):
+        self.assertFalse(matches({"platform":"Vinted","color":"Infrared"},{"colors":["Röd"]}))
+        self.assertTrue(matches({"platform":"Vinted","color":"Dark red"},{"colors":["Röd"]}))
+        self.assertFalse(matches({"platform":"Vinted","material":"Silkweed"},{"materials":["Silke"]}))
+        self.assertTrue(matches({"platform":"Vinted","material":"Organic silk"},{"materials":["Silke"]}))
 
     def test_plick_json_normalizes_and_maps_shared_filters(self):
         item = main.normalize_plick_item({

@@ -112,6 +112,18 @@ def filter_text_terms(value:Any)->set[str]:
     return terms
 
 
+def filter_term_present(term:Any,value:Any)->bool:
+    """Match a whole word or phrase without accepting incidental substrings."""
+    def words(text):
+        decomposed=unicodedata.normalize("NFKD",str(text or "")).casefold()
+        plain="".join(char for char in decomposed if not unicodedata.combining(char))
+        return re.findall(r"[a-z0-9]+",plain)
+    sought=words(term)
+    available=words(value)
+    if not sought or len(sought)>len(available):return False
+    return any(available[index:index+len(sought)]==sought for index in range(len(available)-len(sought)+1))
+
+
 GENERAL_DEFAULTS = {"theme": "dark", "default_interval_seconds": 300}
 
 
@@ -1258,6 +1270,21 @@ def matches(item: dict[str,Any], f:dict[str,Any]) -> bool:
                     return native_path==selected_path or native_path.startswith(selected_path+" > ")
                 selected_leaf=normalize_category(selected_path.split(">")[-1])
                 native_leaf=normalize_category(native_path.split(">")[-1])
+                # If Vinted returns a flattened category label, preserve an
+                # explicit audience instead of treating "Dam jeans" as a
+                # match for "Herr > Kläder > Jeans" just because the leaf
+                # text happens to be the same.
+                def audience(path):
+                    first=normalize_category(str(path).split(">",1)[0])
+                    if any(term in first for term in ("dam","kvinna","female","woman","women","girl","flick")):
+                        return "female"
+                    if first in {"herr","man","male","men","mens","menswear","boy","boys","pojke","pojkar"} or first.startswith(("herr","mens","male","boyswear","pojke")):
+                        return "male"
+                    return None
+                selected_audience=audience(selected_path)
+                native_audience=audience(native_path)
+                if selected_audience and native_audience and selected_audience!=native_audience:
+                    return False
                 return native_leaf==selected_leaf or (selected_leaf and native_leaf.endswith(selected_leaf))
             matched=any((category_matches(selected,native) if item.get("platform")=="Plick" else matches_official_path(selected,native)) for selected in vals for native in item_categories)
         elif k=="genders":
@@ -1278,7 +1305,7 @@ def matches(item: dict[str,Any], f:dict[str,Any]) -> bool:
         elif k in {"colors","materials"}:
             field="color" if k=="colors" else "material"
             native_values=values(item.get(field))
-            matched=any(term in normalize_category(native)
+            matched=any(filter_term_present(term,native)
                 for value in vals for term in filter_text_terms(value)
                 for native in native_values if term)
         else:
@@ -1314,7 +1341,7 @@ def matches(item: dict[str,Any], f:dict[str,Any]) -> bool:
                 # Only infer from title/description when the source omitted
                 # that attribute. A labeled conflicting color must remain out.
                 if not native_values:
-                    matched=any(term in normalize_category(visible_text)
+                    matched=any(filter_term_present(term,visible_text)
                         for value in vals for term in filter_text_terms(value) if term)
             else:
                 terms=[term for value in vals for term in (str(value),*TEXT_FILTER_ALIASES.get(normalize_category(value),()))]
